@@ -18,14 +18,10 @@
 
 from __future__ import annotations
 
-import io
 from collections import Counter
-from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
-import pyarrow.parquet as pq
-from PIL import Image
 
 # 均匀段的位数。4 位即每通道 16 级、合计 4096 色，与精确段相加约 6 千个下标，
 # 词表里颜色段占这个数，其余标记不到 20 个
@@ -48,51 +44,19 @@ def uniform_grid(bits: int = UNIFORM_BITS) -> np.ndarray:
     return np.stack([red.ravel(), green.ravel(), blue.ravel()], axis=1)
 
 
-def _rows_from(path: Path, image_column: str, limit: int | None) -> list:
-    blobs = pq.read_table(path, columns=[image_column])[image_column].to_pylist()
-    return blobs[:limit] if limit is not None else blobs
-
-
-def build_palette(
-    roots: Sequence[Path] | Path,
-    n_exact: int,
-    patterns: Sequence[str] | str,
-    limit_per_file: int | None = None,
-    bits: int = UNIFORM_BITS,
-    image_column: str = "image",
-) -> np.ndarray:
+def palette_from_counts(counts: Counter[int], n_exact: int, bits: int = UNIFORM_BITS) -> np.ndarray:
     """按频次取 ``n_exact`` 个精确颜色，再接一段均匀格，返回 (总数, 3) 的 uint8 调色板。
 
-    精确段排在前面，下标越小越常用；这让模型在开头几类上就有足够的分辨力。
-    多个数据源合起来统计，因为它们共用一个调色板与一套词表。
+    精确段排在前面，下标越小越常用；均匀段承担低频色的回退。颜色统计由调用方完成，
+    因为它需要知道各数据源的读取方式（内嵌字节、磁盘文件、是否需要先转换）。
     """
-    if isinstance(roots, Path):
-        roots = [roots]
-    if isinstance(patterns, str):
-        patterns = [patterns] * len(roots)
-    if len(patterns) != len(roots):
-        raise ValueError("roots 与 patterns 的数量必须一致")
-
-    counts: Counter[int] = Counter()
-    for root, pattern in zip(roots, patterns, strict=True):
-        for path in sorted(Path(root).glob(pattern)):
-            for blob in _rows_from(path, image_column, limit_per_file):
-                if not isinstance(blob, dict) or blob.get("bytes") is None:
-                    continue
-                pixels = np.asarray(Image.open(io.BytesIO(blob["bytes"]))).reshape(-1, 4)
-                opaque = pixels[:, 3] > 0
-                if not opaque.any():
-                    continue
-                keys, tally = np.unique(_to_key(pixels[opaque, :3]), return_counts=True)
-                counts.update(dict(zip(keys.tolist(), tally.tolist(), strict=True)))
-
     if len(counts) < n_exact:
         raise ValueError(f"统计到的精确色只有 {len(counts)} 个，少于精确段容量 {n_exact}")
-
     ordered = np.array([key for key, _ in counts.most_common(n_exact)], dtype=np.int64)
     exact = np.stack([(ordered >> 16) & 0xFF, (ordered >> 8) & 0xFF, ordered & 0xFF], axis=1).astype(np.uint8)
-    grid = uniform_grid(bits)
-    return np.concatenate([exact, grid], axis=0)
+    return np.concatenate([exact, uniform_grid(bits)], axis=0)
+    exact = np.stack([(ordered >> 16) & 0xFF, (ordered >> 8) & 0xFF, ordered & 0xFF], axis=1).astype(np.uint8)
+    return np.concatenate([exact, uniform_grid(bits)], axis=0)
 
 
 def save_palette(palette: np.ndarray, path: Path) -> None:

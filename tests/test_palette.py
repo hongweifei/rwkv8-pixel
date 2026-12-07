@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from pixel.palette import UNIFORM_BITS, PaletteMapper, build_palette, uniform_grid
+from pixel.palette import UNIFORM_BITS, PaletteMapper, palette_from_counts, uniform_grid
 
 
 def _mapper(exact: np.ndarray, bits: int = UNIFORM_BITS) -> PaletteMapper:
@@ -60,49 +60,23 @@ def test_mapper_is_chunk_free_and_vectorized() -> None:
     np.testing.assert_array_equal(once, twice)
 
 
-def test_build_palette_from_tiny_dataset(tmp_path) -> None:
-    import io
+def test_palette_from_counts_orders_by_frequency() -> None:
+    from collections import Counter
 
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-    from PIL import Image
 
-    blobs = []
-    for colors in ([[255, 0, 0], [0, 0, 255]], [[255, 0, 0], [0, 255, 0]]):
-        pixels = np.zeros((4, 4, 4), dtype=np.uint8)
-        pixels[..., 3] = 255
-        pixels[:, :2, :3] = colors[0]
-        pixels[:, 2:, :3] = colors[1]
-        buffer = io.BytesIO()
-        Image.fromarray(pixels, mode="RGBA").save(buffer, format="PNG")
-        blobs.append({"bytes": buffer.getvalue(), "path": None})
-
-    table = pa.table({"image": blobs, "caption": ["a", "b"]})
-    pq.write_table(table, tmp_path / "part.parquet")
-
-    palette = build_palette(tmp_path, n_exact=3, patterns="*.parquet", bits=2)
+    counts = Counter({(255 << 16) | 0 | 0: 10, (0 << 16) | 0 | 255: 5, (0 << 16) | 255 << 8 | 0: 1})
+    palette = palette_from_counts(counts, n_exact=3, bits=2)
     # 精确段 3 色 + 2 bit 均匀段 64 色
     assert palette.shape == (3 + 64, 3)
-    # 精确段按频次排序：红出现两次，排第一
+    # 精确段按频次排序：红出现最多，排第一
     assert palette[0].tolist() == [255, 0, 0]
-    found = {tuple(int(value) for value in row) for row in palette[:3]}
-    assert {(255, 0, 0), (0, 0, 255), (0, 255, 0)} == found
+    assert palette[1].tolist() == [0, 0, 255]
+    assert palette[2].tolist() == [0, 255, 0]
 
 
-def test_build_palette_rejects_insufficient_colors(tmp_path) -> None:
-    import io
+def test_palette_from_counts_rejects_insufficient_colors() -> None:
+    from collections import Counter
 
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-    from PIL import Image
-
-    pixels = np.zeros((4, 4, 4), dtype=np.uint8)
-    pixels[..., 3] = 255
-    pixels[..., :3] = [1, 2, 3]
-    buffer = io.BytesIO()
-    Image.fromarray(pixels, mode="RGBA").save(buffer, format="PNG")
-    table = pa.table({"image": [{"bytes": buffer.getvalue(), "path": None}], "caption": ["a"]})
-    pq.write_table(table, tmp_path / "part.parquet")
 
     with pytest.raises(ValueError, match="精确色"):
-        build_palette(tmp_path, n_exact=10, patterns="*.parquet", bits=2)
+        palette_from_counts(Counter({1: 1}), n_exact=10, bits=2)

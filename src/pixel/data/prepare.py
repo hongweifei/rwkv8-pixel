@@ -31,7 +31,8 @@ import numpy as np
 import pyarrow.parquet as pq
 from PIL import Image
 
-from ..palette import UNIFORM_BITS, PaletteMapper, build_palette, save_palette
+from ..convert import PixelizeOptions, pixelize
+from ..palette import UNIFORM_BITS, PaletteMapper, palette_from_counts, save_palette
 from ..runs import MAX_RUN, encode_image
 from ..tiers import GRID_SIZES, crop_to_content, detect_pixel_scale, fit_to_tier, native_pixels, tier_for
 from ..tokens import TokenLayout
@@ -48,13 +49,20 @@ _TOKEN = re.compile(r"[a-z0-9]+")
 
 @dataclass(frozen=True)
 class SourceSpec:
-    """一种数据源的读取方式。不同数据集的列名不一样，这里统一成同一种行结构。"""
+    """一种数据源的读取方式。不同数据集的列名与形态不一样，这里统一成同一种行结构。"""
 
     pattern: str
+    # 图像列：parquet 里的内嵌字节，或磁盘上的文件路径列
     image_column: str = "image"
+    # 图像来自文件系统时，文件所在的子目录
+    image_dir: str | None = None
+    image_suffix: str = ""
     caption_column: str = "caption"
     # 描述列可以是整串文本，也可以是空格分隔的标签串
     caption_is_tags: bool = False
+    # 普通插画在读取时转成像素画；为空表示数据本身已是像素画
+    convert_grid: int | None = None
+    convert_colors: int = 32
 
 
 def tokenize(text: str) -> list[str]:
@@ -67,17 +75,87 @@ def tokenize_tags(text: str) -> list[str]:
     return [piece.replace("_", " ") for piece in text.split() if piece]
 
 
-def _rows(path: Path, spec: SourceSpec, limit: int | None) -> list[dict]:
-    """读取一个分片，返回统一的 {image, text} 列表。"""
-    table = pq.read_table(path, columns=[spec.image_column, spec.caption_column])
+def _collect_colors(
+    resolved: list[tuple[Path, SourceSpec, list[Path]]], limit_per_file: int | None, n_exact: int
+) -> Counter[int]:
+    """统计所有来源的精确颜色频次。
+
+    转换类来源必须先转成像素画再统计，否则调色板会被插画里那几万种过渡色撑满，
+    而实际编码的对象是转换后的少量离散色。
+    """
+    counts: Counter[int] = Counter()
+    for root, spec, paths in resolved:
+        for path in paths:
+            rows = _rows(root, path, spec, limit_per_file)
+            for row in rows:
+                image = row["image"]
+                if isinstance(image, dict):
+                    payload = image.get("bytes")
+                    if payload is None:
+                        continue
+                    image = Image.open(io.BytesIO(payload))
+                pixels = np.asarray(image.convert("RGBA")).reshape(-1, 4)
+                opaque = pixels[:, 3] > 0
+                if not opaque.any():
+                    continue
+                keys = (
+                    (pixels[opaque, 0].astype(np.int64) << 16)
+                    | (pixels[opaque, 1].astype(np.int64) << 8)
+                    | pixels[opaque, 2]
+                )
+                tally = Counter(keys.tolist())
+                counts.update(tally)
+    return counts
+
+
+def _palette_from_counts(counts: Counter[int], n_exact: int, bits: int) -> np.ndarray:
+    """按频次取精确段，再接均匀格。"""
+    return palette_from_counts(counts, n_exact, bits)
+
+
+def _read_table(path: Path, columns: list[str], limit: int | None) -> dict[str, list]:
+    """读取一个分片，返回按列组织的列表。
+
+    parquet 是主格式；JSONL 用于标签与文件名分离的清单，逐行解析后转成同样的列结构。
+    """
+    if path.suffix == ".jsonl":
+        rows: list[dict] = []
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.strip():
+                    rows.append(json.loads(line))
+        if limit is not None:
+            rows = rows[:limit]
+        return {name: [row.get(name) for row in rows] for name in columns}
+
+    table = pq.read_table(path, columns=columns)
     if limit is not None:
         table = table.slice(0, limit)
+    return {name: table[name].to_pylist() for name in columns}
 
+
+def _rows(root: Path, path: Path, spec: SourceSpec, limit: int | None) -> list[dict]:
+    """读取一个分片，返回统一的 {image, text} 列表。
+
+    ``image`` 是 PIL 图，或 parquet 内嵌的字节字典。转换在读取时完成，
+    这样下游只面对一种输入。
+    """
+    columns = _read_table(path, [spec.image_column, spec.caption_column], limit)
+    images = columns[spec.image_column]
+    texts = columns[spec.caption_column]
     out: list[dict] = []
-    images = table[spec.image_column].to_pylist()
-    texts = table[spec.caption_column].to_pylist()
     for blob, text in zip(images, texts, strict=True):
-        out.append({"image": blob, "text": text or ""})
+        image = blob
+        if spec.image_dir is not None:
+            # 图像在磁盘上，列里存的是文件名
+            image = Image.open(root / spec.image_dir / f"{blob}{spec.image_suffix}")
+        if isinstance(image, Image.Image) and spec.convert_grid is not None:
+            image = pixelize(image, PixelizeOptions(grid=spec.convert_grid, colors=spec.convert_colors))
+        caption = text or ""
+        if spec.caption_is_tags and isinstance(caption, list):
+            # JSONL 里的标签是列表，拼接成空格分隔的串以复用同一条分词路径
+            caption = " ".join(str(tag) for tag in caption)
+        out.append({"image": image, "text": caption})
     return out
 
 
@@ -98,13 +176,13 @@ class _Encoder:
 
     @classmethod
     def encode_shard(
-        cls, path: str, limit: int | None, spec: SourceSpec
-    ) -> tuple[np.ndarray, list[int], list[int], list[int], list[int], int]:
+        cls, root: str, path: str, limit: int | None, spec: SourceSpec
+    ) -> tuple[np.ndarray, list[int], list[int], int]:
         """编码一个分片，返回 (token, 长度, 档位, 张数)。"""
         if cls.mapper is None or cls.layout is None or cls.word_index is None:
             raise RuntimeError("编码器尚未初始化")
         mapper, layout, word_index = cls.mapper, cls.layout, cls.word_index
-        rows = _rows(Path(path), spec, limit)
+        rows = _rows(Path(root), Path(path), spec, limit)
 
         chunks: list[np.ndarray] = []
         lengths: list[int] = []
@@ -156,10 +234,10 @@ class _Encoder:
         return codes
 
 
-def _encode_worker(args: tuple[str, int | None, list, int, int, list[str], TokenLayout, SourceSpec]):
-    path, limit, palette, n_exact, bits, vocab, layout, spec = args
+def _encode_worker(args: tuple[str, str, int | None, list, int, int, list[str], TokenLayout, SourceSpec]):
+    root, path, limit, palette, n_exact, bits, vocab, layout, spec = args
     _Encoder.setup(palette, n_exact, bits, vocab, layout)
-    return _Encoder.encode_shard(path, limit, spec) + (Path(path).name,)
+    return _Encoder.encode_shard(root, path, limit, spec) + (Path(path).name,)
 
 
 # 内置的数据源描述，CLI 与配置按名字引用
@@ -174,6 +252,15 @@ SOURCE_PRESETS: dict[str, dict] = {
         "pattern": "*.parquet",
         "image_column": "image",
         "caption_column": "tag_string_general",
+        "caption_is_tags": True,
+    },
+    # 普通插画，读取时转成像素画。图像以文件形式存放，列里是文件名
+    "illustration": {
+        "pattern": "*.parquet",
+        "image_column": "post_id",
+        "image_dir": "images",
+        "image_suffix": ".jpg",
+        "caption_column": "tags",
         "caption_is_tags": True,
     },
 }
@@ -193,18 +280,22 @@ def resolve_sources(entries: list[dict]) -> list[dict]:
     return out
 
 
-def build_vocab(specs: list[tuple[Path, SourceSpec, int]], size: int) -> list[str]:
+def build_vocab(specs: list[tuple[Path, SourceSpec, list[Path]]], size: int) -> list[str]:
     """按词频截取词表。多个数据源共用一份，避免同义词各占一份下标。"""
     counts: Counter[str] = Counter()
-    for root, spec, _ in specs:
-        for path in sorted(root.glob(spec.pattern)):
-            table = pq.read_table(path, columns=[spec.caption_column])
-            texts = table[spec.caption_column].to_pylist()
-            for text in texts:
+    for _, spec, paths in specs:
+        for path in paths:
+            column = _read_table(path, [spec.caption_column], None)[spec.caption_column]
+            for text in column:
                 if not text:
                     continue
-                words = tokenize_tags(text) if spec.caption_is_tags else tokenize(text)
-                counts.update(words)
+                if isinstance(text, list):
+                    # JSONL 里的标签是列表
+                    counts.update(str(tag).replace("_", " ") for tag in text)
+                elif spec.caption_is_tags:
+                    counts.update(tokenize_tags(text))
+                else:
+                    counts.update(tokenize(text))
     ordered = [word for word, _ in counts.most_common(size)]
     if not ordered:
         raise ValueError("描述语料为空，无法建立词表")
@@ -234,8 +325,12 @@ def prepare(
         spec = SourceSpec(
             pattern=entry.get("pattern", "*.parquet"),
             image_column=entry.get("image_column", "image"),
+            image_dir=entry.get("image_dir"),
+            image_suffix=entry.get("image_suffix", ""),
             caption_column=entry.get("caption_column", "caption"),
             caption_is_tags=entry.get("caption_is_tags", False),
+            convert_grid=entry.get("convert_grid"),
+            convert_colors=entry.get("convert_colors", 32),
         )
         root = Path(entry["root"])
         paths = sorted(root.glob(spec.pattern))
@@ -244,31 +339,26 @@ def prepare(
         resolved.append((root, spec, paths))
 
     print(f"[1/4] 统计全局调色板（精确段 {n_exact} 色 + {bits} bit 均匀段）", flush=True)
-    palette = build_palette(
-        [root for root, _, _ in resolved],
-        n_exact,
-        [spec.pattern for _, spec, _ in resolved],
-        limit_per_file=palette_samples,
-        bits=bits,
-    )
+    counts = _collect_colors(resolved, palette_samples, n_exact)
+    palette = _palette_from_counts(counts, n_exact, bits)
     save_palette(palette, output / "palette.npy")
-    print(f"      调色板共 {len(palette)} 色", flush=True)
+    print(f"      统计到 {len(counts)} 种精确色，调色板共 {len(palette)} 色", flush=True)
 
     print(f"[2/4] 建立描述词表（上限 {vocab_size} 词，{len(resolved)} 个来源）", flush=True)
     vocab = build_vocab(resolved, vocab_size)
     (output / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
 
     layout = TokenLayout(n_color=len(palette), n_tag=len(vocab), n_grid=len(GRID_SIZES))
-    paths_flat: list[tuple[str, SourceSpec]] = []
-    for _, spec, paths in resolved:
-        paths_flat.extend((str(path), spec) for path in paths)
+    jobs: list[tuple] = []
+    for root, spec, paths in resolved:
+        jobs.extend(
+            (str(root), str(path), None, palette, n_exact, bits, vocab, layout, spec) for path in paths
+        )
 
-    # limit 是全局预算，按均分给每个分片一份，余数留给最后一片
-    per_shard = None if limit is None else max(1, limit // max(1, len(paths_flat)))
-    jobs = [
-        (path, per_shard, palette, n_exact, bits, vocab, layout, spec)
-        for path, spec in paths_flat
-    ]
+    # limit 是全局预算，按均分给每个分片一份
+    if limit is not None:
+        per_shard = max(1, limit // max(1, len(jobs)))
+        jobs = [(job[0], job[1], per_shard, *job[3:]) for job in jobs]
 
     worker_count = workers if workers is not None else min(len(jobs), os.cpu_count() or 1)
     worker_count = max(1, worker_count)
