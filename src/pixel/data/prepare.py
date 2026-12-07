@@ -35,6 +35,7 @@ from PIL import Image
 
 from ..convert import PixelizeOptions, pixelize
 from ..palette import UNIFORM_BITS, PaletteMapper, palette_from_counts, save_palette
+from ..runs import MAX_RUN
 from ..tiers import TIERS, tier_for_size
 from ..tokens import TokenLayout
 from ..twostage import split_blocks, stage_one_sequence, stage_two_sequence
@@ -435,6 +436,7 @@ def prepare(
         "uniform_bits": bits,
         "vocab_size": len(vocab),
         "max_tags": MAX_TAGS,
+        "max_run": MAX_RUN,
         "vocab_total": layout.vocab_size,
         "tiers": [
             {

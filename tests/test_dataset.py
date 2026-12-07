@@ -15,12 +15,16 @@ VOCAB = 8
 MAX_RUN = 64
 
 
-def _make_dataset(root: Path, samples: int = 12, seed: int = 0) -> Path:
-    """造一份最小数据集：每条样本为 BOS、一个词、SEP、IMG_START、若干行、IMG_END、EOS。"""
+def _make_dataset(root: Path, samples: int = 12, seed: int = 0, stage: int = 1) -> Path:
+    """造一份最小数据集。
+
+    阶段一的样本为 BOS、档位、一个词、SEP、IMG_START、若干行、IMG_END、EOS。
+    阶段二在前缀里插入粗图段，因此有 COARSE_START 与 COARSE_END。
+    """
     from pixel.runs import encode_image
     from pixel.tokens import TokenLayout
 
-    layout = TokenLayout(n_color=N_COLOR, n_tag=VOCAB, max_run=MAX_RUN)
+    layout = TokenLayout(n_color=N_COLOR, n_tag=VOCAB, max_run=MAX_RUN, n_grid=3)
     rng = np.random.default_rng(seed)
     chunks = []
     offsets = [0]
@@ -29,25 +33,33 @@ def _make_dataset(root: Path, samples: int = 12, seed: int = 0) -> Path:
         height = int(rng.integers(1, 64))
         width = int(rng.integers(1, 64))
         codes[:height, :width] = int(rng.integers(1, N_COLOR))
-        sequence = [layout.bos, layout.tag_id(index % VOCAB), layout.sep, layout.img_start]
+        sequence = [layout.bos, layout.grid_id(2), layout.tag_id(index % VOCAB), layout.sep]
+        if stage == 2:
+            coarse = np.zeros((16, 16), dtype=np.int64)
+            coarse[: height // 4 + 1, : width // 4 + 1] = int(rng.integers(1, N_COLOR))
+            sequence.extend((layout.coarse_start,))
+            for row in encode_image(coarse, N_COLOR, MAX_RUN):
+                sequence.extend(row)
+                sequence.append(layout.row_end)
+            sequence.append(layout.coarse_end)
+        sequence.append(layout.img_start)
         for row in encode_image(codes, N_COLOR, MAX_RUN):
             sequence.extend(row)
             sequence.append(layout.row_end)
         sequence.extend((layout.img_end, layout.eos))
         chunks.append(np.asarray(sequence, dtype=np.int32))
         offsets.append(offsets[-1] + len(sequence))
-    root.mkdir(parents=True, exist_ok=True)
-    np.save(root / "tokens.npy", np.concatenate(chunks))
-    np.save(root / "offsets.npy", np.asarray(offsets, dtype=np.int64))
+
+    directory = root / f"stage{stage}"
+    directory.mkdir(parents=True, exist_ok=True)
+    np.save(directory / "tokens.npy", np.concatenate(chunks))
+    np.save(directory / "offsets.npy", np.asarray(offsets, dtype=np.int64))
     meta = {
-        "samples": samples,
         "n_color": N_COLOR,
         "vocab_size": VOCAB,
         "max_tags": 4,
         "max_run": MAX_RUN,
-        "length_max": int(max(np.diff(offsets))),
-        "rows": 64,
-        "cols": 64,
+        "n_grid": 3,
     }
     (root / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     return root
@@ -58,20 +70,34 @@ def test_dataset_shapes_and_mask(tmp_path: Path) -> None:
     item = dataset[0]
     length = item["input_ids"].numel()
     assert item["targets"].shape == item["input_ids"].shape == item["loss_mask"].shape
-    # 条件段不计损失
-    prefix = dataset.prefix_len
-    assert torch.all(item["targets"][:prefix] == -100)
-    assert torch.all(item["loss_mask"][:prefix] == 0)
-    # 图像段之后的标记都计入
-    assert item["loss_mask"][prefix:].sum() > 0
+    # 条件段不计损失：从 BOS 到 IMG_START（含）都是输入
+    start = dataset.image_start(dataset.sequence(0))
+    assert torch.all(item["targets"][: start + 1] == -100)
+    assert torch.all(item["loss_mask"][: start + 1] == 0)
+    # 图像段及其后的标记都计入
+    assert item["loss_mask"][start + 1 :].sum() > 0
     assert item["loss_mask"].max() == 1.0
     assert length == dataset.length(0) - 1
+
+
+def test_stage_two_mask_starts_at_fine_block(tmp_path: Path) -> None:
+    """阶段二的粗图段是条件，损失只从细块的目标算起。"""
+    root = _make_dataset(tmp_path / "d", stage=2)
+    dataset = TokenDataset(root, stage=2)
+    sequence = dataset.sequence(0)
+    item = dataset[0]
+    coarse_end = int(np.flatnonzero(sequence == dataset.layout.coarse_end)[0])
+    fine_start = dataset.image_start(sequence)
+    assert coarse_end < fine_start
+    # 粗图段整个屏蔽
+    assert torch.all(item["loss_mask"][: fine_start + 1] == 0)
+    assert item["loss_mask"][fine_start + 1 :].sum() > 0
 
 
 def test_dataset_subset_uses_real_indices(tmp_path: Path) -> None:
     root = _make_dataset(tmp_path / "d")
     full = TokenDataset(root)
-    subset = TokenDataset(root, np.array([3, 7]))
+    subset = TokenDataset(root, stage=1, indices=np.array([3, 7]))
     assert len(subset) == 2
     np.testing.assert_array_equal(subset[0]["input_ids"].numpy(), full[3]["input_ids"].numpy())
     np.testing.assert_array_equal(subset[1]["input_ids"].numpy(), full[7]["input_ids"].numpy())
@@ -150,5 +176,6 @@ def test_collate_truncates_past_largest_shape(tmp_path: Path) -> None:
     out = collate(batch, dataset.layout.pad, (8,))
     assert out["input_ids"].shape[1] == 8
     # 补齐与截断都不产生额外的监督信号
-    assert torch.all(out["targets"][:, : dataset.prefix_len] == -100)
+    start = dataset.image_start(dataset.sequence(0))
+    assert torch.all(out["targets"][:, : min(start + 1, 8)] == -100)
     assert out["loss_mask"].sum() <= 8 * len(batch)

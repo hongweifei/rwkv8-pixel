@@ -1,0 +1,31 @@
+data: data/encoded
+output: out/stage1
+device: auto
+
+# 阶段一：在每个档位的粗网格上生成整图。
+# 粗网格边长取 16、32、64，配五种比例，共十五档；最长的样本是 64×64 粗网格。
+d_model: 512
+n_layer: 12
+n_head: 8
+ffn_ratio: 4.0
+head_dim: 768
+# 块长 128。5090 上编译后实测：块长 128、批 16 时 52.3k tok/s，峰值 2.9 GiB
+chunk: 128
+grad_checkpoint: true
+deepembed: true
+rosa: true
+compile: true
+
+epochs: 30
+batch_size: 16
+lr: 0.0012
+weight_decay: 0.01
+warmup_ratio: 0.03
+final_div_factor: 20
+grad_clip: 1.0
+bf16: true
+num_workers: 8
+log_interval: 50
+
+val_ratio: 0.02
+split_seed: 0

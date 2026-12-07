@@ -63,7 +63,6 @@ def _loader(
         persistent_workers=workers > 0,
     )
 
-
 def _compile(model: PixelLM, device: torch.device) -> tuple[object, bool]:
     """在 CUDA 上编译模型。
 
@@ -81,9 +80,12 @@ def _compile(model: PixelLM, device: torch.device) -> tuple[object, bool]:
     return torch.compile(model), True
 
 
-# 训练时补齐到的固定序列长度。按语料的长度分布取，覆盖中位数到 p95：
-# AMBER 全集的中位 510、p90 约 900、最长 7,535。超过最大档的批次按最大档补齐。
-FIXED_SHAPES: tuple[int, ...] = (256, 512, 768, 1024, 1536)
+# 训练时补齐到的固定序列长度。按语料的长度分布取，覆盖中位数到 p95。
+# 阶段一的样本是整张粗网格，比阶段二的长，两套分开给出。超过最大档的批次按最大档补齐。
+FIXED_SHAPES: dict[int, tuple[int, ...]] = {
+    1: (512, 1024, 2048, 3072, 4096),
+    2: (256, 512, 1024, 1536, 2560),
+}
 
 
 def train(
@@ -91,6 +93,7 @@ def train(
     resume: Path | None = None,
     weights_only: bool = False,
     epochs: int | None = None,
+    stage: int = 1,
 ) -> None:
     config = load_config(config_path)
     if epochs is not None:
@@ -102,20 +105,20 @@ def train(
     out_dir = Path(config["output"])
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    full = TokenDataset(data_root, rosa=config.get("rosa", False))
+    full = TokenDataset(data_root, stage=stage, rosa=config.get("rosa", False))
     total = len(full)
     generator = np.random.default_rng(config.get("split_seed", 0))
     order = generator.permutation(total)
     val_size = max(1, int(total * config.get("val_ratio", 0.02)))
     val_indices = np.sort(order[:val_size])
     train_indices = np.sort(order[val_size:])
-    train_set = TokenDataset(data_root, train_indices, rosa=config.get("rosa", False))
-    val_set = TokenDataset(data_root, val_indices, rosa=config.get("rosa", False))
+    train_set = TokenDataset(data_root, stage=stage, indices=train_indices, rosa=config.get("rosa", False))
+    val_set = TokenDataset(data_root, stage=stage, indices=val_indices, rosa=config.get("rosa", False))
     lengths = full.lengths
 
     workers = config.get("num_workers", 0)
     # 开启编译时把形状固定到有限的几档，否则每个新长度都要重新编译一次
-    shapes = FIXED_SHAPES if config.get("compile", False) else None
+    shapes = FIXED_SHAPES[stage] if config.get("compile", False) else None
     loader = _loader(
         train_set, config["batch_size"], True, workers, config.get("split_seed", 0), shapes
     )
@@ -253,6 +256,7 @@ def train(
                 "rosa": arch.rosa,
             },
             "meta": full.meta,
+            "stage": stage,
             "val_indices": val_indices.tolist(),
         }
         torch.save(state, out_dir / "last.pt")
@@ -277,19 +281,34 @@ def preview(
     use_amp: bool,
     count: int = 4,
 ) -> None:
-    """每轮末用训练集的几条描述生成图像，按各自档位解码后拼图。"""
+    """每轮末用训练集的几条样本生成图像。
+
+    阶段一从条件段续写整张粗网格图，产物是该档位的粗网格尺寸。阶段二续写细块，
+    粗图条件来自样本自身的前缀，产物是细块的尺寸。两者都按各自的真实尺寸渲染，
+    便于直接看出训练进展。
+    """
     from .sample import grid_to_rgba, sample_codes, sequence_to_grid
 
     layout = dataset.layout
     palette = np.load(dataset.root / "palette.npy")
     picks = np.random.default_rng(epoch).choice(len(dataset), size=count, replace=False)
     prefixes = []
-    grids = []
+    sizes = []
     for index in picks:
         sequence = dataset.sequence(int(index))
-        stop = int(np.flatnonzero(sequence == layout.img_start)[0])
-        prefixes.append(sequence[: stop + 1])
-        grids.append(dataset.grid_of(int(index)))
+        tier = tier_of(dataset, sequence)
+        stop = int(np.flatnonzero(sequence == layout.img_start)[-1])
+        if dataset.stage == 1:
+            # 阶段一：条件段到最后一条 IMG_START 为止，目标是整张粗网格图
+            prefixes.append(sequence[: stop + 1])
+            sizes.append((tier.coarse_height, tier.coarse_width))
+        else:
+            # 阶段二：连粗图段一起作为条件，目标是细块
+            coarse_end = int(np.flatnonzero(sequence == layout.coarse_end)[0])
+            prefixes.append(sequence[: coarse_end + 2])
+            block = min(tier.block, tier.width)
+            sizes.append((min(tier.block, tier.height), block))
+
     width = max(len(item) for item in prefixes)
     batch = torch.full((count, width), layout.pad, dtype=torch.long)
     for row, item in enumerate(prefixes):
@@ -300,11 +319,25 @@ def preview(
         device,
         temperature=0.9,
         top_k=64,
-        max_tokens=1600,
+        max_tokens=4096,
         use_amp=use_amp,
     )
     images = []
-    for sequence, grid in zip(sequences, grids, strict=True):
-        codes, _ = sequence_to_grid(sequence, layout, grid)
-        images.append(grid_to_rgba(codes, palette, scale=max(1, 128 // grid)))
-    grid_image(images, out_dir / f"sample-epoch{epoch:03d}.png")
+    for sequence, (height_px, width_px) in zip(sequences, sizes, strict=True):
+        codes, _ = sequence_to_grid(sequence, layout, height_px, width_px)
+        scale = max(1, 192 // max(height_px, width_px))
+        images.append(grid_to_rgba(codes, palette, scale=scale))
+    grid_image(images, out_dir / f"stage{dataset.stage}-epoch{epoch:03d}.png")
+
+
+def tier_of(dataset: TokenDataset, sequence: np.ndarray):
+    """从序列的档位 token 反查档位。"""
+    from .tiers import TIERS
+
+    layout = dataset.layout
+    positions = np.flatnonzero(
+        (sequence >= layout.grid_start) & (sequence < layout.grid_start + layout.n_grid)
+    )
+    if positions.size == 0:
+        return TIERS[-1]
+    return TIERS[int(sequence[int(positions[0])]) - layout.grid_start]

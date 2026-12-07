@@ -1,0 +1,32 @@
+data: data/encoded
+output: out/stage2
+device: auto
+
+# 阶段二：以粗图为条件，把细块细化到细网格。
+# 与阶段一共用词表与主干结构，只是序列里多了粗图段，目标是细块。
+d_model: 512
+n_layer: 12
+n_head: 8
+ffn_ratio: 4.0
+head_dim: 768
+chunk: 128
+grad_checkpoint: true
+deepembed: true
+rosa: true
+compile: true
+
+# 阶段二的样本数约为阶段一的数十倍（每张图切成 32 到 64 块），
+# 每轮步数按分块后的总量计算，轮数相应减少
+epochs: 12
+batch_size: 16
+lr: 0.0012
+weight_decay: 0.01
+warmup_ratio: 0.03
+final_div_factor: 20
+grad_clip: 1.0
+bf16: true
+num_workers: 8
+log_interval: 50
+
+val_ratio: 0.02
+split_seed: 0

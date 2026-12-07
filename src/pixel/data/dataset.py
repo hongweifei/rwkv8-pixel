@@ -1,7 +1,11 @@
 """训练用数据集：从一维 token 数组按批切片，长度不齐的补齐到批内最长。
 
-游程编码后样本长度差异很大（中位数 510，p90 约 900），补齐到全长会浪费大量算力；
-按长度分桶出批把补齐代价压到几个百分点以内，同时保持每批内长度接近。
+游程编码后样本长度差异很大，补齐到全长会浪费大量算力；按长度分桶出批把补齐代价
+压到几个百分点以内，同时保持每批内长度接近。
+
+两阶段共用同一套读取逻辑，差别只在损失从哪里开始算。阶段二的序列里粗图段也是
+条件，只有细块那段才是要生成的目标，因此掩码起点由序列中最后一个 IMG_START 决定，
+不能按固定的前缀长度计算。
 """
 
 from __future__ import annotations
@@ -20,32 +24,37 @@ def load_meta(root: Path) -> dict:
     return json.loads((Path(root) / "meta.json").read_text(encoding="utf-8"))
 
 
+def build_layout(meta: dict) -> TokenLayout:
+    return TokenLayout(
+        n_color=meta["n_color"],
+        n_tag=meta["vocab_size"],
+        max_run=meta.get("max_run", 64),
+        n_grid=len(meta.get("tiers") or [1, 2, 3]),
+    )
+
+
 class TokenDataset(Dataset):
     """返回单条样本的输入序列、预测目标与损失掩码。
 
-    掩码只覆盖图像段：条件段（描述词）的损失不计入，那是输入而不是要生成的东西。
-    行尾、IMG_END 与 EOS 都计入，模型需要学会在正确的位置收尾。
+    掩码覆盖图像段，条件段不计入：描述词是输入而不是要生成的东西，阶段二的粗图
+    同样是条件。行尾、IMG_END 与 EOS 都计入，模型需要学会在正确的位置收尾。
+
+    ``stage`` 取 1 或 2，对应产物目录下的子目录。
     """
 
-    def __init__(self, root: Path, indices: np.ndarray | None = None, rosa: bool = False) -> None:
+    def __init__(
+        self, root: Path, stage: int = 1, indices: np.ndarray | None = None, rosa: bool = False
+    ) -> None:
         self.root = Path(root)
+        self.stage = stage
         self.meta = load_meta(self.root)
-        grids = self.meta.get("grids") or [64]
-        self.layout = TokenLayout(
-            n_color=self.meta["n_color"],
-            n_tag=self.meta["vocab_size"],
-            max_run=self.meta["max_run"],
-            n_grid=len(grids),
-        )
-        self.tokens = np.load(self.root / "tokens.npy")
-        self.offsets = np.load(self.root / "offsets.npy")
-        self.tiers = np.load(self.root / "tiers.npy") if (self.root / "tiers.npy").exists() else None
+        self.layout = build_layout(self.meta)
+        self.directory = self.root / f"stage{stage}"
+        self.tokens = np.load(self.directory / "tokens.npy")
+        self.offsets = np.load(self.directory / "offsets.npy")
         self.rosa = rosa
         self.indices = np.arange(len(self.offsets) - 1) if indices is None else np.asarray(indices)
         self.lengths = np.diff(self.offsets)
-        # 条件段长度：BOS + 档位 + 最多 max_tags 个词 + SEP + IMG_START，
-        # 其后的 token 才计入损失
-        self.prefix_len = 2 + self.meta["max_tags"] + 2
         self._rosa_cache: dict[int, torch.Tensor] = {}
 
     def __len__(self) -> int:
@@ -60,23 +69,14 @@ class TokenDataset(Dataset):
         start, stop = int(self.offsets[real]), int(self.offsets[real + 1])
         return self.tokens[start:stop]
 
-    def tier(self, index: int) -> int:
-        """该样本的分辨率档位下标；没有档位文件时按最后一档（最大网格）处理。"""
-        if self.tiers is None:
-            return self.layout.n_grid - 1
-        return int(self.tiers[int(self.indices[index])])
-
-    def grid_of(self, index: int) -> int:
-        """该样本的网格边长。"""
-        grids = self.meta.get("grids") or [64]
-        return int(grids[self.tier(index)])
-
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
         sequence = self.sequence(index)
         inputs = sequence[:-1]
         targets = sequence[1:].copy()
-        # 条件段不计损失；IMG_START 及之前的 token 一律屏蔽
-        targets[: self.prefix_len] = -100
+        # 损失只从图像段的目标开始：targets 相对 inputs 右移一位，
+        # 因此 images 段起点的下一个位置才是第一个要预测的 token
+        start = self.image_start(sequence)
+        targets[: start + 1] = -100
         sample = {
             "input_ids": torch.from_numpy(inputs.astype(np.int64)),
             "targets": torch.from_numpy(targets.astype(np.int64)),
@@ -85,6 +85,17 @@ class TokenDataset(Dataset):
         if self.rosa:
             sample["rosa"] = self._rosa_hint(index, inputs)
         return sample
+
+    def image_start(self, sequence: np.ndarray) -> int:
+        """序列里最后一个 IMG_START 的下标。
+
+        阶段一只有一个 IMG_START；阶段二有两个，前一个是粗图的起点，后一个是细块的
+        起点。取后一个，粗图段整个屏蔽。
+        """
+        positions = np.flatnonzero(sequence == self.layout.img_start)
+        if positions.size == 0:
+            raise ValueError("序列里没有 IMG_START，样本格式不符")
+        return int(positions[-1])
 
     def _rosa_hint(self, index: int, inputs: np.ndarray) -> torch.Tensor:
         cached = self._rosa_cache.get(index)

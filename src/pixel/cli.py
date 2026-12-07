@@ -61,11 +61,12 @@ def _parse_source(text: str) -> dict:
 def train(
     config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/ar.yaml"),
     epochs: Annotated[int | None, typer.Option(help="覆盖配置里的轮数")] = None,
+    stage: Annotated[int, typer.Option(help="阶段：1 生成粗网格整图，2 细化细块")] = 1,
 ) -> None:
     """训练自回归主干。"""
     from .train_ar import train as run
 
-    run(config, epochs=epochs)
+    run(config, epochs=epochs, stage=stage)
 
 
 @app.command()
@@ -74,11 +75,12 @@ def resume(
     checkpoint: Annotated[Path, typer.Option(help="断点文件")] = Path("out/ar/last.pt"),
     epochs: Annotated[int | None, typer.Option(help="本段要跑多少轮")] = None,
     weights_only: Annotated[bool, typer.Option(help="只载入权重，优化器与调度从零开始")] = False,
+    stage: Annotated[int, typer.Option(help="阶段：1 生成粗网格整图，2 细化细块")] = 1,
 ) -> None:
     """从断点续训。"""
     from .train_ar import train as run
 
-    run(config, resume=checkpoint, weights_only=weights_only, epochs=epochs)
+    run(config, resume=checkpoint, weights_only=weights_only, epochs=epochs, stage=stage)
 
 
 @app.command()
