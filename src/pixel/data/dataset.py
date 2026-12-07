@@ -1,6 +1,6 @@
 """训练用数据集：从一维 token 数组按批切片，长度不齐的补齐到批内最长。
 
-游程编码后样本长度差异很大（中位数 748，p90 1320），补齐到全长会浪费大量算力；
+游程编码后样本长度差异很大（中位数 510，p90 约 900），补齐到全长会浪费大量算力；
 按长度分桶出批把补齐代价压到几个百分点以内，同时保持每批内长度接近。
 """
 
@@ -43,9 +43,9 @@ class TokenDataset(Dataset):
         self.rosa = rosa
         self.indices = np.arange(len(self.offsets) - 1) if indices is None else np.asarray(indices)
         self.lengths = np.diff(self.offsets)
-        # 条件段长度：BOS + 分级 + 类别 + 档位 + 最多 max_tags 个词 + SEP + IMG_START
+        # 条件段长度：BOS + 档位 + 最多 max_tags 个词 + SEP + IMG_START，
         # 其后的 token 才计入损失
-        self.prefix_len = 4 + self.meta["max_tags"] + 2
+        self.prefix_len = 2 + self.meta["max_tags"] + 2
         self._rosa_cache: dict[int, torch.Tensor] = {}
 
     def __len__(self) -> int:
@@ -148,39 +148,52 @@ class LengthBucketSampler(Sampler[list[int]]):
         yield from batches
 
 
-def make_collate(pad: int):
+def make_collate(pad: int, shapes: tuple[int, ...] | None = None):
     """返回一个可被 pickle 的补齐函数。
 
     Windows 的多进程用 spawn 启动子进程，DataLoader 要把 collate_fn 序列化后传给
     子进程，因此不能传 lambda 或闭包。
+
+    ``shapes`` 给出固定的目标长度，``None`` 表示补到批内最长。固定形状是为了让
+    ``torch.compile`` 不必为每个新长度重新编译；超出最大档的批次按最大档截断，
+    截断部分的损失同样不计入。
     """
 
     def fn(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
-        return collate(batch, pad)
+        return collate(batch, pad, shapes)
 
     return fn
 
 
-def collate(batch: list[dict[str, torch.Tensor]], pad: int) -> dict[str, torch.Tensor]:
-    """把一批长短不一的样本补齐到批内最长。
+def collate(
+    batch: list[dict[str, torch.Tensor]], pad: int, shapes: tuple[int, ...] | None = None
+) -> dict[str, torch.Tensor]:
+    """把一批长短不一的样本补齐到统一宽度。
 
     补齐位置的 targets 设成 −100、掩码设 0，损失与梯度都不计入，因此补齐不改变结果。
+    ``shapes`` 为空时补到批内最长；给出时补到能容纳该批的最小固定档，超出最大档的部分
+    截断（截断处不改 targets，只是不再有对应的输入，等价于该样本被截短）。
     """
-    width = max(len(item["input_ids"]) for item in batch)
+    longest = max(len(item["input_ids"]) for item in batch)
+    if shapes:
+        width = next((size for size in shapes if size >= longest), shapes[-1])
+    else:
+        width = longest
     inputs = torch.full((len(batch), width), pad, dtype=torch.long)
     targets = torch.full((len(batch), width), -100, dtype=torch.long)
     masks = torch.zeros((len(batch), width), dtype=torch.float32)
     for row, item in enumerate(batch):
-        length = len(item["input_ids"])
-        inputs[row, :length] = item["input_ids"]
-        targets[row, :length] = item["targets"]
-        masks[row, :length] = item["loss_mask"]
+        # 固定档小于样本长度时截断，尾部不参与训练
+        length = min(len(item["input_ids"]), width)
+        inputs[row, :length] = item["input_ids"][:length]
+        targets[row, :length] = item["targets"][:length]
+        masks[row, :length] = item["loss_mask"][:length]
     out = {"input_ids": inputs, "targets": targets, "loss_mask": masks}
     if "rosa" in batch[0]:
         # ROSA 无匹配的位置是 −1，补齐位置同样取 −1，模型按无匹配屏蔽
         hints = torch.full((len(batch), width), -1, dtype=torch.long)
         for row, item in enumerate(batch):
-            length = len(item["rosa"])
-            hints[row, :length] = item["rosa"]
+            length = min(len(item["rosa"]), width)
+            hints[row, :length] = item["rosa"][:length]
         out["rosa"] = hints
     return out

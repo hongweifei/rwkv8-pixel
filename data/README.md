@@ -24,7 +24,8 @@ foreach ($f in @(
 
 ## Danbooru2026 元数据
 
-用来统计标签与分级，图像本体不在本项目使用范围内（见 `docs/data-and-resolution.md`）。
+用来统计 `pixel_art` 标签的规模与分布。图像按 `post_id % 1000` 分布在一千个 tar 分片里，
+合计 3.4 TB，因此这份元数据只用于评估，不作为训练数据来源。
 
 ```powershell
 mkdir data/danbooru
@@ -33,7 +34,7 @@ curl.exe -L -C - --retry 5 -o posts-snapshot.parquet `
   "https://www.modelscope.cn/datasets/mirror013/danbooru2026/resolve/master/metadata/posts-snapshot.parquet"
 ```
 
-3.81 GiB。国内走 ModelScope 约 4 MB/s，走 `hf-mirror.com` 只有 0.28 MB/s，差一个量级。
+3.81 GiB。国内走 ModelScope 约 4 MB/s，走 `hf-mirror.com` 只有 0.28 MB/s。
 
 ## 整理后的缓存
 

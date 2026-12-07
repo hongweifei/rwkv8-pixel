@@ -130,3 +130,25 @@ def test_collate_with_rosa(tmp_path: Path) -> None:
     for row, item in enumerate(batch):
         length = len(item["rosa"])
         assert torch.all(out["rosa"][row, length:] == -1)
+
+
+def test_collate_snaps_to_fixed_shapes(tmp_path: Path) -> None:
+    """给出固定档时宽度取能容纳该批的最小档，与批内最长无关。"""
+    dataset = TokenDataset(_make_dataset(tmp_path / "d"))
+    batch = [dataset[index] for index in range(3)]
+    longest = max(len(item["input_ids"]) for item in batch)
+    shapes = (longest + 50, longest + 500)
+    out = collate(batch, dataset.layout.pad, shapes)
+    assert out["input_ids"].shape[1] == shapes[0]
+
+
+def test_collate_truncates_past_largest_shape(tmp_path: Path) -> None:
+    """超出最大档的样本被截断，截断处的目标不计损失。"""
+    dataset = TokenDataset(_make_dataset(tmp_path / "d"))
+    batch = [dataset[index] for index in range(2)]
+    assert max(len(item["input_ids"]) for item in batch) > 8
+    out = collate(batch, dataset.layout.pad, (8,))
+    assert out["input_ids"].shape[1] == 8
+    # 补齐与截断都不产生额外的监督信号
+    assert torch.all(out["targets"][:, : dataset.prefix_len] == -100)
+    assert out["loss_mask"].sum() <= 8 * len(batch)

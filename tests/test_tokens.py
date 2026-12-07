@@ -13,21 +13,17 @@ def test_special_tokens_are_distinct_and_ordered() -> None:
     ids = [layout.row_end, layout.bos, layout.sep, layout.eos, layout.pad, layout.img_start, layout.img_end]
     assert len(set(ids)) == len(ids)
     assert ids == sorted(ids)
-    # 条件标记依次排在 IMG_END 之后：档位、分级、类别，最后才是词
+    # 条件标记依次排在 IMG_END 之后：档位，然后是词
     assert layout.grid_start == layout.img_end + 1
-    assert layout.rating_start == layout.grid_start + layout.n_grid
-    assert layout.kind_start == layout.rating_start + layout.n_rating
-    assert layout.tag_start == layout.kind_start + layout.n_kind
+    assert layout.tag_start == layout.grid_start + layout.n_grid
     assert layout.vocab_size == layout.tag_start + 100
 
 
 def test_condition_tokens_are_distinct() -> None:
     layout = TokenLayout(n_color=16, n_tag=8, n_grid=3)
     grid = [layout.grid_id(i) for i in range(layout.n_grid)]
-    rating = [layout.rating_id(i) for i in range(layout.n_rating)]
-    kind = [layout.kind_id(i) for i in range(layout.n_kind)]
     tag = [layout.tag_id(i) for i in range(layout.n_tag)]
-    everything = grid + rating + kind + tag
+    everything = grid + tag
     assert len(set(everything)) == len(everything)
     assert everything == sorted(everything)
     # 图像段的取值区间不包含任何条件标记

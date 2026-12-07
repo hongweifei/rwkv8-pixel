@@ -14,7 +14,7 @@ from .device import describe_device, resolve_device
 from .rwkv8 import ModelConfig, PixelLM
 from .sample import Condition, build_prefix, grid_to_rgba, sample_codes
 from .tiers import GRID_SIZES
-from .tokens import KINDS, RATINGS, TokenLayout
+from .tokens import TokenLayout
 from .visual import grid_image
 
 
@@ -66,8 +66,6 @@ def run_sample(
     seed: int = 0,
     output: Path = Path("out/sample.png"),
     grid: int = 64,
-    rating: str = "general",
-    kind: str = "unknown",
 ) -> None:
     device = resolve_device(config.get("device", "auto"))
     data_root = Path(config["data"])
@@ -79,22 +77,15 @@ def run_sample(
     if grid not in grids:
         raise SystemExit(f"档位 {grid} 不在 {grids} 里")
     tier = grids.index(grid)
-    if rating not in RATINGS:
-        raise SystemExit(f"分级必须是 {RATINGS} 之一")
-    if kind not in KINDS:
-        raise SystemExit(f"类别必须是 {KINDS} 之一")
 
     words = encode_prompt(prompt, vocab, layout, meta["max_tags"])
-    condition = Condition(words=words, rating=rating, kind=kind, tier=tier)
+    condition = Condition(words=words, tier=tier)
     prefix = build_prefix(layout, condition)
     batch = torch.from_numpy(np.repeat(prefix[None, :], num, axis=0)).to(device)
 
     torch.manual_seed(seed)
     generator = torch.Generator().manual_seed(seed)
-    print(
-        f"设备: {describe_device(device)}，{num} 张，档位 {grid}×{grid}，"
-        f"分级 {rating}，类别 {kind}，温度 {temperature}，top-k {top_k}"
-    )
+    print(f"设备: {describe_device(device)}，{num} 张，档位 {grid}×{grid}，温度 {temperature}，top-k {top_k}")
     sequences = sample_codes(
         model,
         batch,

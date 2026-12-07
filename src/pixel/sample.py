@@ -1,7 +1,7 @@
 """采样底层原语：前缀构造、图像段采样与解码。
 
 生成按档位进行：每个请求指定一个档位（16/32/64），模型按该档的网格边长逐行生成。
-前缀里写明档位、分级与类别，图像段只允许颜色、游程长度与行尾三种 token。
+前缀里写明档位与描述词，图像段只允许颜色、游程长度与行尾三种 token。
 """
 
 from __future__ import annotations
@@ -13,24 +13,20 @@ import torch
 
 from .device import maybe_autocast
 from .runs import decode_rows, parse_rows
-from .tokens import KINDS, RATINGS, TokenLayout
+from .tokens import TokenLayout
 
 
 @dataclass(frozen=True)
 class Condition:
-    """一次生成请求的条件。"""
+    """一次生成请求的条件：描述词与分辨率档位。"""
 
     words: list[int]
-    rating: str = "general"
-    kind: str = "unknown"
     tier: int = 2
 
 
 def build_prefix(layout: TokenLayout, condition: Condition) -> np.ndarray:
     """把条件拼成前缀，末端带 IMG_START，之后由模型续写。"""
-    rating = RATINGS.index(condition.rating) if condition.rating in RATINGS else 0
-    kind = KINDS.index(condition.kind) if condition.kind in KINDS else KINDS.index("unknown")
-    sequence = [layout.bos, layout.rating_id(rating), layout.kind_id(kind), layout.grid_id(condition.tier)]
+    sequence = [layout.bos, layout.grid_id(condition.tier)]
     sequence.extend(layout.tag_id(index) for index in condition.words)
     sequence.extend((layout.sep, layout.img_start))
     return np.asarray(sequence, dtype=np.int64)

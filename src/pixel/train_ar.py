@@ -38,7 +38,14 @@ def build_model(config: dict, dataset: TokenDataset) -> PixelLM:
     return PixelLM(arch)
 
 
-def _loader(dataset: TokenDataset, batch_size: int, shuffle: bool, workers: int, seed: int) -> DataLoader:
+def _loader(
+    dataset: TokenDataset,
+    batch_size: int,
+    shuffle: bool,
+    workers: int,
+    seed: int,
+    shapes: tuple[int, ...] | None = None,
+) -> DataLoader:
     pad = dataset.layout.pad
     sampler = LengthBucketSampler(
         dataset.lengths[dataset.indices],
@@ -52,9 +59,31 @@ def _loader(dataset: TokenDataset, batch_size: int, shuffle: bool, workers: int,
         batch_sampler=sampler,
         num_workers=workers,
         # Windows 的多进程要用 spawn，collate_fn 必须可被 pickle，不能传 lambda
-        collate_fn=make_collate(pad),
+        collate_fn=make_collate(pad, shapes),
         persistent_workers=workers > 0,
     )
+
+
+def _compile(model: PixelLM, device: torch.device) -> tuple[object, bool]:
+    """在 CUDA 上编译模型。
+
+    不加约束的 ``torch.compile`` 会为每个新的序列长度重新编译，实测第一次迭代就要
+    154 秒。放开动态形状（``dynamic=True``）在本模型的梯度检查点与自定义 autograd
+    组合下会触发 dynamo 内部断言（``lift_tracked_freevar_to_input``），这条路走不通。
+
+    所以改为在数据侧把形状固定下来：``FixedShapeCollate`` 把每批补齐到固定的若干种
+    长度之一，形状种类有限，编译只发生几次。默认形状见 ``FIXED_SHAPES``。
+    """
+    if device.type != "cuda" or torch.version.hip:
+        print("compile 只在 CUDA 上启用，当前后端跳过")
+        return model, False
+    torch._dynamo.config.cache_size_limit = 64
+    return torch.compile(model), True
+
+
+# 训练时补齐到的固定序列长度。按语料的长度分布取，覆盖中位数到 p95：
+# AMBER 全集的中位 510、p90 约 900、最长 7,535。超过最大档的批次按最大档补齐。
+FIXED_SHAPES: tuple[int, ...] = (256, 512, 768, 1024, 1536)
 
 
 def train(
@@ -85,8 +114,14 @@ def train(
     lengths = full.lengths
 
     workers = config.get("num_workers", 0)
-    loader = _loader(train_set, config["batch_size"], True, workers, config.get("split_seed", 0))
-    val_loader = _loader(val_set, config["batch_size"], False, min(workers, 2), config.get("split_seed", 0))
+    # 开启编译时把形状固定到有限的几档，否则每个新长度都要重新编译一次
+    shapes = FIXED_SHAPES if config.get("compile", False) else None
+    loader = _loader(
+        train_set, config["batch_size"], True, workers, config.get("split_seed", 0), shapes
+    )
+    val_loader = _loader(
+        val_set, config["batch_size"], False, min(workers, 2), config.get("split_seed", 0), shapes
+    )
 
     model = build_model(config, full).to(device)
     optimizer = torch.optim.AdamW(
@@ -116,11 +151,18 @@ def train(
             start_epoch = state["epoch"] + 1
         del state
 
+    # torch.compile 只在 CUDA 上开：实测同一配置 16.3k → 52.3k tok/s。
+    # ROCm 侧的 bf16 三角求解会退回通用求解器，编译直接失败，因此按后端判断。
+    # 参数量要在包装前统计，OptimizedModule 走不通自定义方法
+    parameters = model.parameter_count()
+    arch = model.cfg
+    model, compiled = _compile(model, device) if config.get("compile", False) else (model, False)
+
     print(
-        f"设备: {describe_device(device)}，参数量 {model.parameter_count() / 1e6:.2f}M，"
+        f"设备: {describe_device(device)}，参数量 {parameters / 1e6:.2f}M，"
         f"词表 {full.layout.vocab_size}，序列长度 {lengths.min()}~{lengths.max()}"
         f"（中位 {int(np.median(lengths))}），训练 {len(train_indices)} / 验证 {len(val_indices)}，"
-        f"每轮 {len(loader)} 步"
+        f"每轮 {len(loader)} 步，编译={compiled}"
     )
 
     def evaluate() -> float:
@@ -201,14 +243,14 @@ def train(
             "train_loss": epoch_loss,
             "val_loss": val_loss,
             "arch": {
-                "d_model": model.cfg.d_model,
-                "n_layer": model.cfg.n_layer,
-                "n_head": model.cfg.n_head,
-                "ffn_ratio": model.cfg.ffn_ratio,
-                "deepembed": model.cfg.deepembed,
-                "head_dim": model.cfg.head_dim,
-                "chunk": model.cfg.chunk,
-                "rosa": model.cfg.rosa,
+                "d_model": arch.d_model,
+                "n_layer": arch.n_layer,
+                "n_head": arch.n_head,
+                "ffn_ratio": arch.ffn_ratio,
+                "deepembed": arch.deepembed,
+                "head_dim": arch.head_dim,
+                "chunk": arch.chunk,
+                "rosa": arch.rosa,
             },
             "meta": full.meta,
             "val_indices": val_indices.tolist(),

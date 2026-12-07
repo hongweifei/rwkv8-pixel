@@ -7,8 +7,6 @@
     tokens.npy       全部样本的 token 拼接成一维 int32 数组
     offsets.npy      (N + 1,) 的分段起点
     tiers.npy        (N,) 每张样本的档位下标
-    ratings.npy      (N,) 每张样本的分级下标
-    kinds.npy        (N,) 每张样本的类别下标
     meta.json        整理参数与统计
 
 样本按档位分组排列：先所有 16 档，再 32 档，最后 64 档。这样训练时按档位取区间
@@ -36,7 +34,7 @@ from PIL import Image
 from ..palette import UNIFORM_BITS, PaletteMapper, build_palette, save_palette
 from ..runs import MAX_RUN, encode_image
 from ..tiers import GRID_SIZES, crop_to_content, detect_pixel_scale, fit_to_tier, native_pixels, tier_for
-from ..tokens import KINDS, RATINGS, TokenLayout
+from ..tokens import TokenLayout
 
 # 词表规模。AMBER 的 10 万条描述合计约 4.7 万种词形，取 4,000 个最高频的足以覆盖
 # 绝大多数表述，低频专名退化为忽略，不影响「按描述生成精灵图」这件事
@@ -57,8 +55,6 @@ class SourceSpec:
     caption_column: str = "caption"
     # 描述列可以是整串文本，也可以是空格分隔的标签串
     caption_is_tags: bool = False
-    kind_column: str | None = "kind"
-    rating_column: str | None = None
 
 
 def tokenize(text: str) -> list[str]:
@@ -72,23 +68,16 @@ def tokenize_tags(text: str) -> list[str]:
 
 
 def _rows(path: Path, spec: SourceSpec, limit: int | None) -> list[dict]:
-    """读取一个分片，返回统一的 {image, text, kind, rating} 列表。"""
-    columns = [spec.image_column, spec.caption_column]
-    if spec.kind_column:
-        columns.append(spec.kind_column)
-    if spec.rating_column:
-        columns.append(spec.rating_column)
-    table = pq.read_table(path, columns=columns)
+    """读取一个分片，返回统一的 {image, text} 列表。"""
+    table = pq.read_table(path, columns=[spec.image_column, spec.caption_column])
     if limit is not None:
         table = table.slice(0, limit)
 
     out: list[dict] = []
     images = table[spec.image_column].to_pylist()
     texts = table[spec.caption_column].to_pylist()
-    kinds = table[spec.kind_column].to_pylist() if spec.kind_column else [None] * len(images)
-    ratings = table[spec.rating_column].to_pylist() if spec.rating_column else [None] * len(images)
-    for blob, text, kind, rating in zip(images, texts, kinds, ratings, strict=True):
-        out.append({"image": blob, "text": text or "", "kind": kind, "rating": rating})
+    for blob, text in zip(images, texts, strict=True):
+        out.append({"image": blob, "text": text or ""})
     return out
 
 
@@ -111,7 +100,7 @@ class _Encoder:
     def encode_shard(
         cls, path: str, limit: int | None, spec: SourceSpec
     ) -> tuple[np.ndarray, list[int], list[int], list[int], list[int], int]:
-        """编码一个分片，返回 (token, 长度, 档位, 分级, 类别, 张数)。"""
+        """编码一个分片，返回 (token, 长度, 档位, 张数)。"""
         if cls.mapper is None or cls.layout is None or cls.word_index is None:
             raise RuntimeError("编码器尚未初始化")
         mapper, layout, word_index = cls.mapper, cls.layout, cls.word_index
@@ -120,8 +109,6 @@ class _Encoder:
         chunks: list[np.ndarray] = []
         lengths: list[int] = []
         tier_ids: list[int] = []
-        rating_ids: list[int] = []
-        kind_ids: list[int] = []
         for row in rows:
             codes = cls._codes(row["image"], mapper)
             if codes is None:
@@ -132,12 +119,7 @@ class _Encoder:
             native = native_pixels(crop_to_content(codes), scale)
             grid = fit_to_tier(native, tier)
 
-            kind = str(row["kind"] or "unknown").lower()
-            rating = str(row["rating"] or "general").lower()
-            sequence: list[int] = [layout.bos]
-            sequence.append(layout.rating_id(RATINGS.index(rating) if rating in RATINGS else 0))
-            sequence.append(layout.kind_id(KINDS.index(kind) if kind in KINDS else KINDS.index("unknown")))
-            sequence.append(layout.grid_id(tier.index))
+            sequence: list[int] = [layout.bos, layout.grid_id(tier.index)]
             words = tokenize_tags(row["text"]) if spec.caption_is_tags else tokenize(row["text"])
             tag_ids = [word_index[word] for word in words if word in word_index]
             sequence.extend(layout.tag_id(index) for index in tag_ids[:MAX_TAGS])
@@ -150,19 +132,10 @@ class _Encoder:
             chunks.append(np.asarray(sequence, dtype=np.int32))
             lengths.append(len(sequence))
             tier_ids.append(tier.index)
-            rating_ids.append(RATINGS.index(rating) if rating in RATINGS else 0)
-            kind_ids.append(KINDS.index(kind) if kind in KINDS else KINDS.index("unknown"))
 
         if not chunks:
-            return np.empty(0, dtype=np.int32), [], [], [], [], 0
-        return (
-            np.concatenate(chunks),
-            lengths,
-            tier_ids,
-            rating_ids,
-            kind_ids,
-            len(chunks),
-        )
+            return np.empty(0, dtype=np.int32), [], [], 0
+        return np.concatenate(chunks), lengths, tier_ids, len(chunks)
 
     @classmethod
     def _codes(cls, image, mapper: PaletteMapper) -> np.ndarray | None:
@@ -196,16 +169,12 @@ SOURCE_PRESETS: dict[str, dict] = {
         "image_column": "image",
         "caption_column": "caption",
         "caption_is_tags": False,
-        "kind_column": "kind",
-        "rating_column": None,
     },
     "danbooru": {
         "pattern": "*.parquet",
         "image_column": "image",
         "caption_column": "tag_string_general",
         "caption_is_tags": True,
-        "kind_column": None,
-        "rating_column": "rating",
     },
 }
 
@@ -267,8 +236,6 @@ def prepare(
             image_column=entry.get("image_column", "image"),
             caption_column=entry.get("caption_column", "caption"),
             caption_is_tags=entry.get("caption_is_tags", False),
-            kind_column=entry.get("kind_column", "kind"),
-            rating_column=entry.get("rating_column"),
         )
         root = Path(entry["root"])
         paths = sorted(root.glob(spec.pattern))
@@ -311,27 +278,23 @@ def prepare(
     if worker_count == 1:
         for job in jobs:
             results.append(_encode_worker(job))
-            print(f"  {results[-1][-1]}: {results[-1][5]} 张", flush=True)
+            print(f"  {results[-1][-1]}: {results[-1][3]} 张", flush=True)
     else:
         with ProcessPoolExecutor(max_workers=worker_count) as pool:
             for result in pool.map(_encode_worker, jobs):
                 results.append(result)
-                done = sum(item[5] for item in results)
-                print(f"  {result[-1]}: {result[5]} 张，累计 {done} 张", flush=True)
+                done = sum(item[3] for item in results)
+                print(f"  {result[-1]}: {result[3]} 张，累计 {done} 张", flush=True)
 
     # 拼成样本级的扁平序列：每个样本在 token 流里占区间的 [起, 止)
     lengths_all: list[int] = []
     tiers_all: list[int] = []
-    ratings_all: list[int] = []
-    kinds_all: list[int] = []
     spans: list[tuple[int, int]] = []
     cursor = 0
     for item in results:
-        for length, tier, rating, kind in zip(item[1], item[2], item[3], item[4], strict=True):
+        for length, tier in zip(item[1], item[2], strict=True):
             lengths_all.append(length)
             tiers_all.append(tier)
-            ratings_all.append(rating)
-            kinds_all.append(kind)
             spans.append((cursor, cursor + length))
             cursor += length
 
@@ -344,8 +307,6 @@ def prepare(
     pieces = [tokens[spans[index][0] : spans[index][1]] for index in order]
     lengths_sorted = [lengths_all[index] for index in order]
     tiers_sorted = [tiers_all[index] for index in order]
-    ratings_sorted = [ratings_all[index] for index in order]
-    kinds_sorted = [kinds_all[index] for index in order]
 
     merged = np.concatenate(pieces) if pieces else np.empty(0, dtype=np.int32)
     offsets = np.zeros(len(lengths_sorted) + 1, dtype=np.int64)
@@ -354,8 +315,6 @@ def prepare(
     np.save(output / "tokens.npy", merged)
     np.save(output / "offsets.npy", offsets)
     np.save(output / "tiers.npy", np.asarray(tiers_sorted, dtype=np.int8))
-    np.save(output / "ratings.npy", np.asarray(ratings_sorted, dtype=np.int8))
-    np.save(output / "kinds.npy", np.asarray(kinds_sorted, dtype=np.int8))
 
     tier_hist = Counter(tiers_sorted)
     stats = {
@@ -373,8 +332,6 @@ def prepare(
         "length_median": float(np.median(lengths_sorted)),
         "length_p90": float(np.percentile(lengths_sorted, 90)),
         "length_max": int(max(lengths_sorted)),
-        "rating_counts": dict(Counter(ratings_sorted)),
-        "kind_counts": dict(Counter(kinds_sorted)),
     }
     (output / "meta.json").write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
     print(

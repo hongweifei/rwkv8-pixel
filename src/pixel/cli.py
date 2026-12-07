@@ -92,8 +92,6 @@ def sample(
     seed: Annotated[int, typer.Option(help="随机种子")] = 0,
     output: Annotated[Path, typer.Option(help="输出文件")] = Path("out/sample.png"),
     grid: Annotated[int, typer.Option(help="输出网格边长，取 16、32 或 64")] = 64,
-    rating: Annotated[str, typer.Option(help="分级：general / sensitive / questionable / explicit")] = "general",
-    kind: Annotated[str, typer.Option(help="类别，如 creature、character、object")] = "unknown",
 ) -> None:
     """按描述生成像素画。"""
     from .config import load_config
@@ -109,8 +107,6 @@ def sample(
         seed=seed,
         output=output,
         grid=grid,
-        rating=rating,
-        kind=kind,
     )
 
 

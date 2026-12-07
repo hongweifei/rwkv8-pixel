@@ -1,0 +1,37 @@
+data: data/encoded
+output: out/ar-5090
+device: auto
+raw: data/amber
+
+# 按 RTX 5090（32 GiB，Blackwell）放大。本机核显那份是 8 层 256 维、10.5M，
+# 在这张卡上容量不足：同一份数据每轮只要十几分钟，值得把模型做大。
+d_model: 512
+n_layer: 12
+n_head: 8
+ffn_ratio: 4.0
+head_dim: 768
+# 块长 128。5090 上编译后实测：块长 128、批 16 时 52.3k tok/s，峰值 2.9 GiB；
+# 块长 256 与更大批量的收益不再明显，而编译时间显著变长
+chunk: 128
+grad_checkpoint: true
+deepembed: true
+rosa: true
+# torch.compile 在 CUDA 上有 2.2 倍加速（同配置 16.3k → 36.1k，批 16 到 52.3k）。
+# ROCm 上编译会因 bf16 的三角求解退回而失败，因此只在 CUDA 开启
+compile: true
+
+# 每轮 99,742 × 684 ≈ 68M token。30 轮约 2B token，与 114M 参数的容量匹配。
+# 编译后批 16、52k tok/s 时每轮约 22 分钟
+epochs: 30
+batch_size: 16
+lr: 0.0012
+weight_decay: 0.01
+warmup_ratio: 0.03
+final_div_factor: 20
+grad_clip: 1.0
+bf16: true
+num_workers: 8
+log_interval: 50
+
+val_ratio: 0.02
+split_seed: 0
