@@ -1,19 +1,21 @@
-"""数据集整理：把源数据转成调色板、词表与按档位分组的游程编码缓存。
+"""数据集整理：把源数据转成调色板、词表与两阶段的游程编码缓存。
 
 产物落在输出目录下::
 
-    palette.npy      (n_color, 3) 的 uint8 调色板
-    vocab.json       描述用的词表
-    tokens.npy       全部样本的 token 拼接成一维 int32 数组
-    offsets.npy      (N + 1,) 的分段起点
-    tiers.npy        (N,) 每张样本的档位下标
-    meta.json        整理参数与统计
+    palette.npy        (n_color, 3) 的 uint8 调色板
+    vocab.json         描述用的词表
+    stage1/tokens.npy  阶段一的整图序列，拼接成一维 int32
+    stage1/offsets.npy (N + 1,) 的分段起点
+    stage2/tokens.npy  阶段二的块序列
+    stage2/offsets.npy (M + 1,) 的分段起点
+    meta.json          整理参数与统计
 
-样本按档位分组排列：先所有 16 档，再 32 档，最后 64 档。这样训练时按档位取区间
-即可，不必每批再筛选，也让长度分桶天然落在同一档内。
+阶段一的样本是整张 64 网格图；阶段二把同一张图的 256 网格切成 64 见方的块，
+每块配上它在粗图上对应的区域作为条件。一张图产出一条阶段一样本与十六条阶段二样本，
+两者共用同一份调色板与词表。
 
-编码按分片分派给多个进程：单张图要解码 PNG、映射调色板、做游程编码，全是单线程
-的 CPU 计算，串行跑 10 万张要十几分钟而 16 个核只用了 1 个。
+编码按分片分派给多个进程：单张图要解码、像素化、映射调色板、做游程编码，
+全是单线程的 CPU 计算，串行跑 31 万张要几小时而全部核心只用一个。
 """
 
 from __future__ import annotations
@@ -33,16 +35,16 @@ from PIL import Image
 
 from ..convert import PixelizeOptions, pixelize
 from ..palette import UNIFORM_BITS, PaletteMapper, palette_from_counts, save_palette
-from ..runs import MAX_RUN, encode_image
-from ..tiers import GRID_SIZES, crop_to_content, detect_pixel_scale, fit_to_tier, native_pixels, tier_for
+from ..tiers import TIERS, tier_for_size
 from ..tokens import TokenLayout
+from ..twostage import split_blocks, stage_one_sequence, stage_two_sequence
 
-# 词表规模。AMBER 的 10 万条描述合计约 4.7 万种词形，取 4,000 个最高频的足以覆盖
-# 绝大多数表述，低频专名退化为忽略，不影响「按描述生成精灵图」这件事
+# 词表规模。描述语料按词频截取，低频专名退化为忽略
 VOCAB_SIZE = 4000
 MAX_TAGS = 32
-# 精确段容量。实测 1,024 个最常用色能无损覆盖 44% 的像素，再往上边际收益很小
-N_EXACT = 1024
+# 调色板精确段容量。实测插画像素化后 4000 张就有 869 万种精确颜色，
+# 容量从 4096 提到 16384 时平均最近邻距离从 6.66 降到 4.51
+N_EXACT = 16384
 
 _TOKEN = re.compile(r"[a-z0-9]+")
 
@@ -60,9 +62,11 @@ class SourceSpec:
     caption_column: str = "caption"
     # 描述列可以是整串文本，也可以是空格分隔的标签串
     caption_is_tags: bool = False
-    # 普通插画在读取时转成像素画；为空表示数据本身已是像素画
-    convert_grid: int | None = None
-    convert_colors: int = 32
+    # 数据是普通插画，需要在编码时先转成像素画。
+    # 本身画在像素网格上的数据（如精灵图）保持原样，直接规整到档位网格
+    is_illustration: bool = False
+    # 插画转像素画时的每图颜色上限，0 表示交给全局调色板
+    convert_colors: int = 0
 
 
 def tokenize(text: str) -> list[str]:
@@ -76,7 +80,7 @@ def tokenize_tags(text: str) -> list[str]:
 
 
 def _collect_colors(
-    resolved: list[tuple[Path, SourceSpec, list[Path]]], limit_per_file: int | None, n_exact: int
+    resolved: list[tuple[Path, SourceSpec, list[Path]]], limit_per_file: int | None
 ) -> Counter[int]:
     """统计所有来源的精确颜色频次。
 
@@ -88,30 +92,30 @@ def _collect_colors(
         for path in paths:
             rows = _rows(root, path, spec, limit_per_file)
             for row in rows:
-                image = row["image"]
-                if isinstance(image, dict):
-                    payload = image.get("bytes")
-                    if payload is None:
-                        continue
-                    image = Image.open(io.BytesIO(payload))
-                pixels = np.asarray(image.convert("RGBA")).reshape(-1, 4)
-                opaque = pixels[:, 3] > 0
+                pixels = row["pixels"]
+                if spec.is_illustration:
+                    # 插画先按档位缩成像素画再统计，否则调色板会被几万种过渡色撑满
+                    tier = tier_for_size(pixels.shape[1], pixels.shape[0])
+                    image = Image.fromarray(pixels, mode="RGBA")
+                    image = pixelize(
+                        image,
+                        PixelizeOptions(
+                            grid=max(tier.height, tier.width), colors=spec.convert_colors
+                        ),
+                    )
+                    pixels = np.asarray(image)
+                opaque = pixels[..., 3] > 0
                 if not opaque.any():
                     continue
-                keys = (
-                    (pixels[opaque, 0].astype(np.int64) << 16)
-                    | (pixels[opaque, 1].astype(np.int64) << 8)
-                    | pixels[opaque, 2]
-                )
-                tally = Counter(keys.tolist())
-                counts.update(tally)
+                values = pixels[opaque][:, :3].astype(np.int64)
+                keys = (values[:, 0] << 16) | (values[:, 1] << 8) | values[:, 2]
+                counts.update(Counter(keys.tolist()))
     return counts
 
 
 def _palette_from_counts(counts: Counter[int], n_exact: int, bits: int) -> np.ndarray:
     """按频次取精确段，再接均匀格。"""
     return palette_from_counts(counts, n_exact, bits)
-
 
 def _read_table(path: Path, columns: list[str], limit: int | None) -> dict[str, list]:
     """读取一个分片，返回按列组织的列表。
@@ -137,30 +141,37 @@ def _read_table(path: Path, columns: list[str], limit: int | None) -> dict[str, 
 def _rows(root: Path, path: Path, spec: SourceSpec, limit: int | None) -> list[dict]:
     """读取一个分片，返回统一的 {image, text} 列表。
 
-    ``image`` 是 PIL 图，或 parquet 内嵌的字节字典。转换在读取时完成，
-    这样下游只面对一种输入。
+    ``image`` 是已经解码进内存的 RGBA 数组，文件句柄在读取后立即释放：
+    分片动辄上万张图，惰性打开的句柄会撞上系统的打开文件上限。
     """
-    columns = _read_table(path, [spec.image_column, spec.caption_column], limit)
-    images = columns[spec.image_column]
-    texts = columns[spec.caption_column]
+    columns_in = _read_table(path, [spec.image_column, spec.caption_column], limit)
+    images = columns_in[spec.image_column]
+    texts = columns_in[spec.caption_column]
     out: list[dict] = []
     for blob, text in zip(images, texts, strict=True):
-        image = blob
         if spec.image_dir is not None:
             # 图像在磁盘上，列里存的是文件名
-            image = Image.open(root / spec.image_dir / f"{blob}{spec.image_suffix}")
-        if isinstance(image, Image.Image) and spec.convert_grid is not None:
-            image = pixelize(image, PixelizeOptions(grid=spec.convert_grid, colors=spec.convert_colors))
+            with Image.open(root / spec.image_dir / f"{blob}{spec.image_suffix}") as handle:
+                pixels = np.asarray(handle.convert("RGBA"))
+        elif isinstance(blob, dict) and blob.get("bytes") is not None:
+            with Image.open(io.BytesIO(blob["bytes"])) as handle:
+                pixels = np.asarray(handle.convert("RGBA"))
+        else:
+            continue
         caption = text or ""
         if spec.caption_is_tags and isinstance(caption, list):
             # JSONL 里的标签是列表，拼接成空格分隔的串以复用同一条分词路径
             caption = " ".join(str(tag) for tag in caption)
-        out.append({"image": image, "text": caption})
+        out.append({"pixels": pixels, "text": caption})
     return out
 
 
 class _Encoder:
-    """子进程侧的编码器：调色板与词表在进程内初始化一次，之后逐张复用。"""
+    """子进程侧的编码器：调色板与词表在进程内初始化一次，之后逐张复用。
+
+    每张图按其源尺寸进入对应的档位，产出两套样本：阶段一的整图序列，
+    与阶段二的一批块序列。两套共用同一份调色板与词表。
+    """
 
     palette: np.ndarray | None = None
     mapper: PaletteMapper | None = None
@@ -168,7 +179,9 @@ class _Encoder:
     word_index: dict[str, int] | None = None
 
     @classmethod
-    def setup(cls, palette: np.ndarray, n_exact: int, bits: int, vocab: list[str], layout: TokenLayout) -> None:
+    def setup(
+        cls, palette: np.ndarray, n_exact: int, bits: int, vocab: list[str], layout: TokenLayout
+    ) -> None:
         cls.palette = palette
         cls.mapper = PaletteMapper(palette, n_exact, bits)
         cls.layout = layout
@@ -177,55 +190,87 @@ class _Encoder:
     @classmethod
     def encode_shard(
         cls, root: str, path: str, limit: int | None, spec: SourceSpec
-    ) -> tuple[np.ndarray, list[int], list[int], int]:
-        """编码一个分片，返回 (token, 长度, 档位, 张数)。"""
+    ) -> tuple[list[np.ndarray], list[np.ndarray], int]:
+        """编码一个分片，返回 (阶段一序列列表, 阶段二序列列表, 张数)。"""
         if cls.mapper is None or cls.layout is None or cls.word_index is None:
             raise RuntimeError("编码器尚未初始化")
         mapper, layout, word_index = cls.mapper, cls.layout, cls.word_index
         rows = _rows(Path(root), Path(path), spec, limit)
 
-        chunks: list[np.ndarray] = []
-        lengths: list[int] = []
-        tier_ids: list[int] = []
+        stage_one: list[np.ndarray] = []
+        stage_two: list[np.ndarray] = []
         for row in rows:
-            codes = cls._codes(row["image"], mapper)
-            if codes is None:
-                continue
-            scale = detect_pixel_scale(codes)
-            tier = tier_for(scale)
-            # 还原到原生尺寸再按整数倍放回该档，避免把放大后的画布当内容
-            native = native_pixels(crop_to_content(codes), scale)
-            grid = fit_to_tier(native, tier)
+            pixels = row["pixels"]
+            image = Image.fromarray(pixels, mode="RGBA")
+            tier = tier_for_size(*image.size)
+            # 普通插画先缩到档位网格；本身画在网格上的数据由 _codes 直接规整
+            source = image
+            if spec.is_illustration:
+                source = pixelize(
+                    image,
+                    PixelizeOptions(grid=max(tier.height, tier.width), colors=spec.convert_colors),
+                )
+            fine = cls._codes(source, mapper, tier.width, tier.height)
+            # 粗图由细图按块取代表色得到，阶段一在粗网格上整图生成
+            coarse = cls._downsample(fine, tier.coarse_height, tier.coarse_width)
 
-            sequence: list[int] = [layout.bos, layout.grid_id(tier.index)]
             words = tokenize_tags(row["text"]) if spec.caption_is_tags else tokenize(row["text"])
             tag_ids = [word_index[word] for word in words if word in word_index]
-            sequence.extend(layout.tag_id(index) for index in tag_ids[:MAX_TAGS])
-            sequence.extend((layout.sep, layout.img_start))
-            for runs in encode_image(grid, layout.n_color, MAX_RUN):
-                sequence.extend(runs)
-                sequence.append(layout.row_end)
-            sequence.extend((layout.img_end, layout.eos))
 
-            chunks.append(np.asarray(sequence, dtype=np.int32))
-            lengths.append(len(sequence))
-            tier_ids.append(tier.index)
+            stage_one.append(
+                np.asarray(
+                    stage_one_sequence(layout, tier.index, tag_ids, coarse, MAX_TAGS),
+                    dtype=np.int32,
+                )
+            )
+            for sample in split_blocks(fine, coarse, tier.ratio, tier.block):
+                stage_two.append(
+                    np.asarray(
+                        stage_two_sequence(layout, tier.index, tag_ids, sample, MAX_TAGS),
+                        dtype=np.int32,
+                    )
+                )
 
-        if not chunks:
-            return np.empty(0, dtype=np.int32), [], [], 0
-        return np.concatenate(chunks), lengths, tier_ids, len(chunks)
+        return stage_one, stage_two, len(stage_one)
 
-    @classmethod
-    def _codes(cls, image, mapper: PaletteMapper) -> np.ndarray | None:
-        """把一行图像数据解成调色板下标图，0 表示透明。"""
-        if isinstance(image, dict):
-            payload = image.get("bytes")
-            if payload is None:
-                return None
-            image = Image.open(io.BytesIO(payload))
-        if not isinstance(image, Image.Image):
-            return None
-        pixels = np.asarray(image.convert("RGBA"))
+    @staticmethod
+    def _downsample(codes: np.ndarray, height: int, width: int) -> np.ndarray:
+        """把网格图缩到 ``height × width``，每个目标单元取源区域里出现最多的码。
+
+        取众数而不是均值：码是调色板下标，下标做平均没有意义。源尺寸是目标尺寸的
+        整数倍时按块统计；否则用最近邻取点，避免块边界不对齐产生的伪影。
+        """
+        source_height, source_width = codes.shape
+        if source_height % height or source_width % width:
+            rows = (np.arange(height) * source_height // height).clip(0, source_height - 1)
+            cols = (np.arange(width) * source_width // width).clip(0, source_width - 1)
+            return codes[np.ix_(rows, cols)]
+
+        fy, fx = source_height // height, source_width // width
+        blocks = (
+            codes.reshape(height, fy, width, fx)
+            .transpose(0, 2, 1, 3)
+            .reshape(height, width, fy * fx)
+        )
+        # 码的取值范围是调色板容量加透明位，用计数矩阵一次性取众数
+        limit = int(codes.max()) + 1
+        counts = np.zeros((height, width, limit), dtype=np.int32)
+        for row in range(height):
+            for col in range(width):
+                counts[row, col] = np.bincount(blocks[row, col], minlength=limit)
+        return counts.argmax(axis=2).astype(codes.dtype)
+
+    @staticmethod
+    def _codes(image: Image.Image, mapper: PaletteMapper, width: int, height: int) -> np.ndarray:
+        """把图像解成 ``height × width`` 的调色板下标图，0 表示透明。
+
+        缩放方向决定重采样方式：缩小用面积平均，放大用双线性。
+        """
+        rgba = image.convert("RGBA")
+        if rgba.size != (width, height):
+            shrinking = rgba.size[0] >= width and rgba.size[1] >= height
+            rgba = rgba.resize((width, height), Image.BOX if shrinking else Image.LANCZOS)
+        pixels = np.asarray(rgba)
         opaque = pixels[..., 3] > 0
         codes = np.zeros(pixels.shape[:2], dtype=np.int64)
         if opaque.any():
@@ -234,7 +279,7 @@ class _Encoder:
         return codes
 
 
-def _encode_worker(args: tuple[str, str, int | None, list, int, int, list[str], TokenLayout, SourceSpec]):
+def _encode_worker(args: tuple):
     root, path, limit, palette, n_exact, bits, vocab, layout, spec = args
     _Encoder.setup(palette, n_exact, bits, vocab, layout)
     return _Encoder.encode_shard(root, path, limit, spec) + (Path(path).name,)
@@ -254,14 +299,15 @@ SOURCE_PRESETS: dict[str, dict] = {
         "caption_column": "tag_string_general",
         "caption_is_tags": True,
     },
-    # 普通插画，读取时转成像素画。图像以文件形式存放，列里是文件名
+    # 普通插画，编码时先转成像素画。图像以文件形式存放，列里是文件名
     "illustration": {
-        "pattern": "*.parquet",
+        "pattern": "*.jsonl",
         "image_column": "post_id",
         "image_dir": "images",
         "image_suffix": ".jpg",
         "caption_column": "tags",
         "caption_is_tags": True,
+        "is_illustration": True,
     },
 }
 
@@ -315,7 +361,8 @@ def prepare(
     """整理多个数据源，返回写进 meta.json 的统计。
 
     ``sources`` 每项是 ``{root, pattern, image_column, caption_column, ...}``，
-    描述与读取方式由 ``SourceSpec`` 决定。
+    描述与读取方式由 ``SourceSpec`` 决定。图像按自身尺寸进入对应档位，
+    见 ``tiers``。
     """
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -329,8 +376,8 @@ def prepare(
             image_suffix=entry.get("image_suffix", ""),
             caption_column=entry.get("caption_column", "caption"),
             caption_is_tags=entry.get("caption_is_tags", False),
-            convert_grid=entry.get("convert_grid"),
-            convert_colors=entry.get("convert_colors", 32),
+            is_illustration=entry.get("is_illustration", False),
+            convert_colors=entry.get("convert_colors", 0),
         )
         root = Path(entry["root"])
         paths = sorted(root.glob(spec.pattern))
@@ -338,21 +385,22 @@ def prepare(
             raise FileNotFoundError(f"{root} 下没有匹配 {spec.pattern} 的文件")
         resolved.append((root, spec, paths))
 
-    print(f"[1/4] 统计全局调色板（精确段 {n_exact} 色 + {bits} bit 均匀段）", flush=True)
-    counts = _collect_colors(resolved, palette_samples, n_exact)
-    palette = _palette_from_counts(counts, n_exact, bits)
+    print(f"[1/4] 统计全局调色板（精确段 {n_exact} 色）", flush=True)
+    counts = _collect_colors(resolved, palette_samples)
+    palette = palette_from_counts(counts, n_exact, bits)
     save_palette(palette, output / "palette.npy")
-    print(f"      统计到 {len(counts)} 种精确色，调色板共 {len(palette)} 色", flush=True)
+    print(f"      统计到 {len(counts):,} 种精确色，调色板共 {len(palette):,} 色", flush=True)
 
     print(f"[2/4] 建立描述词表（上限 {vocab_size} 词，{len(resolved)} 个来源）", flush=True)
     vocab = build_vocab(resolved, vocab_size)
     (output / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
 
-    layout = TokenLayout(n_color=len(palette), n_tag=len(vocab), n_grid=len(GRID_SIZES))
+    layout = TokenLayout(n_color=len(palette), n_tag=len(vocab), n_grid=len(TIERS))
     jobs: list[tuple] = []
     for root, spec, paths in resolved:
         jobs.extend(
-            (str(root), str(path), None, palette, n_exact, bits, vocab, layout, spec) for path in paths
+            (str(root), str(path), None, palette, n_exact, bits, vocab, layout, spec)
+            for path in paths
         )
 
     # limit 是全局预算，按均分给每个分片一份
@@ -368,65 +416,64 @@ def prepare(
     if worker_count == 1:
         for job in jobs:
             results.append(_encode_worker(job))
-            print(f"  {results[-1][-1]}: {results[-1][3]} 张", flush=True)
+            print(f"  {results[-1][-1]}: {results[-1][2]} 张", flush=True)
     else:
         with ProcessPoolExecutor(max_workers=worker_count) as pool:
             for result in pool.map(_encode_worker, jobs):
                 results.append(result)
-                done = sum(item[3] for item in results)
-                print(f"  {result[-1]}: {result[3]} 张，累计 {done} 张", flush=True)
+                done = sum(item[2] for item in results)
+                print(f"  {result[-1]}: {result[2]} 张，累计 {done} 张", flush=True)
 
-    # 拼成样本级的扁平序列：每个样本在 token 流里占区间的 [起, 止)
-    lengths_all: list[int] = []
-    tiers_all: list[int] = []
-    spans: list[tuple[int, int]] = []
-    cursor = 0
-    for item in results:
-        for length, tier in zip(item[1], item[2], strict=True):
-            lengths_all.append(length)
-            tiers_all.append(tier)
-            spans.append((cursor, cursor + length))
-            cursor += length
+    stage_one = [sequence for item in results for sequence in item[0]]
+    stage_two = [sequence for item in results for sequence in item[1]]
+    if not stage_one:
+        raise RuntimeError("没有编码出任何样本")
 
-    tokens = np.concatenate([item[0] for item in results if item[0].size])
-    if cursor != len(tokens):
-        raise RuntimeError(f"样本长度合计 {cursor} 与 token 总数 {len(tokens)} 不一致")
-
-    # 按档位稳定排序：同档内保持原有顺序，跨分片的样本归到一起
-    order = sorted(range(len(lengths_all)), key=lambda index: (tiers_all[index], index))
-    pieces = [tokens[spans[index][0] : spans[index][1]] for index in order]
-    lengths_sorted = [lengths_all[index] for index in order]
-    tiers_sorted = [tiers_all[index] for index in order]
-
-    merged = np.concatenate(pieces) if pieces else np.empty(0, dtype=np.int32)
-    offsets = np.zeros(len(lengths_sorted) + 1, dtype=np.int64)
-    np.cumsum(lengths_sorted, out=offsets[1:])
-
-    np.save(output / "tokens.npy", merged)
-    np.save(output / "offsets.npy", offsets)
-    np.save(output / "tiers.npy", np.asarray(tiers_sorted, dtype=np.int8))
-
-    tier_hist = Counter(tiers_sorted)
     stats = {
-        "samples": len(lengths_sorted),
         "n_color": len(palette),
         "n_exact": n_exact,
         "uniform_bits": bits,
         "vocab_size": len(vocab),
         "max_tags": MAX_TAGS,
-        "max_run": MAX_RUN,
         "vocab_total": layout.vocab_size,
-        "grids": list(GRID_SIZES),
-        "tier_counts": {str(grid): tier_hist.get(index, 0) for index, grid in enumerate(GRID_SIZES)},
-        "length_mean": float(np.mean(lengths_sorted)),
-        "length_median": float(np.median(lengths_sorted)),
-        "length_p90": float(np.percentile(lengths_sorted, 90)),
-        "length_max": int(max(lengths_sorted)),
+        "tiers": [
+            {
+                "height": tier.height,
+                "width": tier.width,
+                "coarse_height": tier.coarse_height,
+                "coarse_width": tier.coarse_width,
+                "block": tier.block,
+                "aspect": tier.aspect,
+            }
+            for tier in TIERS
+        ],
     }
+    stats.update(_write_stage(output / "stage1", stage_one, "stage1"))
+    stats.update(_write_stage(output / "stage2", stage_two, "stage2"))
     (output / "meta.json").write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
     print(
-        f"[4/4] 完成：{stats['samples']} 张，平均 {stats['length_mean']:.0f} token，"
-        f"档位分布 {stats['tier_counts']}",
+        f"[4/4] 完成：阶段一 {stats['stage1_samples']:,} 条（中位 {stats['stage1_length_median']:.0f} token），"
+        f"阶段二 {stats['stage2_samples']:,} 条（中位 {stats['stage2_length_median']:.0f} token）",
         flush=True,
     )
     return stats
+
+
+def _write_stage(directory: Path, sequences: list[np.ndarray], prefix: str) -> dict:
+    """把一个阶段的序列列表写成分段存储，返回该阶段的统计。"""
+    directory.mkdir(parents=True, exist_ok=True)
+    lengths = [len(sequence) for sequence in sequences]
+    merged = np.concatenate([sequence.astype(np.int32) for sequence in sequences])
+    offsets = np.zeros(len(lengths) + 1, dtype=np.int64)
+    np.cumsum(lengths, out=offsets[1:])
+    np.save(directory / "tokens.npy", merged)
+    np.save(directory / "offsets.npy", offsets)
+
+    values = np.asarray(lengths)
+    return {
+        f"{prefix}_samples": len(lengths),
+        f"{prefix}_length_mean": float(values.mean()),
+        f"{prefix}_length_median": float(np.median(values)),
+        f"{prefix}_length_p90": float(np.percentile(values, 90)),
+        f"{prefix}_length_max": int(values.max()),
+    }

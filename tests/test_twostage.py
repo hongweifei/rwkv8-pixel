@@ -1,0 +1,142 @@
+"""两阶段样本构建的测试：块切分、粗图对应与序列形态。"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from pixel.runs import MAX_RUN, decode_rows, parse_rows
+from pixel.tokens import TokenLayout
+from pixel.twostage import (
+    StageTwoSample,
+    assemble,
+    coarse_region,
+    encode_grid,
+    image_span,
+    split_blocks,
+    stage_one_sequence,
+    stage_two_sequence,
+)
+
+
+def _layout() -> TokenLayout:
+    return TokenLayout(n_color=64, n_tag=8, max_run=MAX_RUN, n_grid=2)
+
+
+def _grid(size: int, seed: int = 0) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    return rng.integers(0, 8, size=(size, size)).astype(np.int64)
+
+
+def test_coarse_region_takes_corresponding_area() -> None:
+    coarse = np.arange(64, dtype=np.int64).reshape(8, 8)
+    # 细块在 (0, 0)，放大 4 倍，对应粗图左上 2×2
+    region = coarse_region(coarse, top=0, left=0, block=8, ratio=4)
+    np.testing.assert_array_equal(region, coarse[:2, :2])
+    # 细块在 (8, 4)，对应粗图 (2, 1) 起的 2×2
+    region = coarse_region(coarse, top=8, left=4, block=8, ratio=4)
+    np.testing.assert_array_equal(region, coarse[2:4, 1:3])
+
+
+def test_split_blocks_covers_every_pixel() -> None:
+    fine = _grid(128)
+    coarse = _grid(32, seed=1)
+    samples = split_blocks(fine, coarse, ratio=4, block=64)
+    assert len(samples) == 4
+    rebuilt = assemble(fine.shape[0], fine.shape[1], samples)
+    np.testing.assert_array_equal(rebuilt, fine)
+
+
+def test_split_blocks_handles_partial_edge() -> None:
+    """网格不是块长整数倍时，末行末列允许块略小，拼回后仍完整。"""
+    fine = _grid(96)
+    coarse = _grid(24, seed=2)
+    samples = split_blocks(fine, coarse, ratio=4, block=64)
+    assert len(samples) == 4
+    rebuilt = assemble(96, 96, samples)
+    np.testing.assert_array_equal(rebuilt, fine)
+
+
+def test_coarse_region_clips_at_boundary() -> None:
+    """粗图不足以覆盖要求的区域时，取实际可用的部分，不越界。"""
+    coarse = _grid(16)
+    region = coarse_region(coarse, top=48, left=48, block=64, ratio=4)
+    # 细块起点 48 在粗网格上是第 12 行，只剩 4 行可用
+    assert region.shape == (4, 4)
+
+
+def test_coarse_region_full_when_inside() -> None:
+    coarse = _grid(64)
+    region = coarse_region(coarse, top=0, left=0, block=64, ratio=4)
+    assert region.shape == (16, 16)
+
+
+def test_encode_grid_roundtrip() -> None:
+    layout = _layout()
+    grid = _grid(16, seed=3)
+    sequence = encode_grid(layout, grid)
+    assert sequence.count(layout.row_end) == 16
+    rows = parse_rows(sequence, layout.n_color, layout.max_run)
+    np.testing.assert_array_equal(decode_rows(rows, 16), grid)
+
+
+def test_stage_one_sequence_shape() -> None:
+    layout = _layout()
+    grid = _grid(16)
+    sequence = stage_one_sequence(layout, tier=1, words=[0, 3, 5], grid=grid, max_tags=4)
+    assert sequence[0] == layout.bos
+    assert sequence[1] == layout.grid_id(1)
+    assert sequence[2:5] == [layout.tag_id(0), layout.tag_id(3), layout.tag_id(5)]
+    assert sequence[5] == layout.sep
+    assert sequence[6] == layout.img_start
+    assert layout.coarse_start not in sequence
+    assert sequence[-2:] == [layout.img_end, layout.eos]
+
+
+def test_stage_two_sequence_has_coarse_then_fine() -> None:
+    layout = _layout()
+    coarse = _grid(8, seed=4)
+    fine = _grid(16, seed=5)
+    sample = StageTwoSample(coarse=coarse, fine=fine, origin=(0, 0))
+    sequence = stage_two_sequence(layout, tier=1, words=[0], sample=sample, max_tags=4)
+
+    assert sequence.count(layout.coarse_start) == 1
+    assert sequence.count(layout.coarse_end) == 1
+    # 粗图在细块之前，顺序不可颠倒
+    assert sequence.index(layout.coarse_start) < sequence.index(layout.coarse_end)
+    assert sequence.index(layout.coarse_end) < sequence.index(layout.img_start)
+    # 两个图像段：粗图与细块
+    assert sequence.count(layout.img_start) == 1
+    assert sequence.count(layout.img_end) == 1
+
+
+def test_image_span_points_at_fine_segment() -> None:
+    """损失起点必须是细块的 IMG_START，否则会去学粗图。"""
+    layout = _layout()
+    sample = StageTwoSample(coarse=_grid(8, 6), fine=_grid(16, 7), origin=(0, 0))
+    sequence = stage_two_sequence(layout, tier=0, words=[1], sample=sample, max_tags=4)
+    array = np.asarray(sequence, dtype=np.int64)
+    span = image_span(layout, array)
+    assert sequence[span] == layout.img_start
+    # 粗图段整体在 span 之前
+    coarse_end = sequence.index(layout.coarse_end)
+    assert coarse_end < span
+
+
+def test_image_span_requires_img_start() -> None:
+    layout = _layout()
+    with pytest.raises(ValueError, match="IMG_START"):
+        image_span(layout, np.asarray([layout.bos, layout.sep], dtype=np.int64))
+
+
+def test_stage_two_target_can_be_decoded() -> None:
+    """从阶段二序列里能精确还原细块，说明格式自洽。"""
+    layout = _layout()
+    fine = _grid(16, seed=8)
+    sample = StageTwoSample(coarse=_grid(8, 9), fine=fine, origin=(0, 0))
+    sequence = stage_two_sequence(layout, tier=0, words=[2], sample=sample, max_tags=4)
+    start = sequence.index(layout.coarse_end) + 1
+    stop = sequence.index(layout.img_end)
+    values = [token for token in sequence[start:stop] if token <= layout.row_end]
+    rows = parse_rows(values, layout.n_color, layout.max_run)
+    np.testing.assert_array_equal(decode_rows(rows, 16), fine)

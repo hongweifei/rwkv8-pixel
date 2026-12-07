@@ -1,28 +1,42 @@
-"""多分辨率档位：按精灵图的原生像素网格分档，而不是把大图缩到小图。
+"""分辨率档位：按细节量与宽高比共同分档。
 
-AMBER 的实测分布决定了档位怎么切：72.5% 的精灵原生尺寸不超过 32 像素，
-只有 27.5% 真正画在 64 网格上。统一按 64×64 输出时，七成样本的大部分 token
-都在说「这里是透明的」，算力与容量都浪费在画布尺寸上。
+档位由粗网格的尺寸定义，细网格是粗网格的四倍，两者成对出现。粗网格的边长取
+16、32、64 三档，每档配五种宽高比，共十五个档位::
 
-分档的依据是像素倍率：一个美术像素占 s×s 个画布像素时，原生尺寸就是 ``64 // s``。
-倍率从像素本身量出来，做法是在内容区域内找最小的、能让每个 s×s 块基本同色的周期。
+    粗 16  → 细 64    粗 32 → 细 128    粗 64 → 细 256
+    16×16              32×32              64×64        1:1
+    16×12              32×24              64×48        4:3
+    12×16              24×32              48×64        3:4
+    16×8               32×16              64×32        2:1
+    8×16               16×32              32×64        1:2
 
-档位取 16、32、64 三档。原生尺寸 8…16 归 16 档，17…32 归 32 档，33…64 归 64 档。
-宁可选大一档也不选小一档：选小档会把美术像素合并，信息不可恢复；选大档只是四周
-多一圈透明，代价可控。
+粗网格边长都是块边长的整数倍：块边长取粗网格长边的四分之一，因此每个档位沿长边
+恒为四块，块数随宽高比在 8 到 16 之间变化。这样细块在序列里的长度只由档位决定，
+同一档内的块长度一致，跨档之间按比例缩放。
+
+选档规则：先按长边定分辨率档，再按源图宽高比选最接近的比例。档位给定精确的
+目标尺寸，源图按该尺寸重采样。
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
-import numpy as np
-
-# 三档的网格边长。序列长度与面积成正比，16 档约 200 token，32 档约 500，64 档约 1100
-GRID_SIZES: tuple[int, ...] = (16, 32, 64)
-
-# 允许的原生最小尺寸。比 8 还小的图在 16 档里会缩到不足一个美术像素可辨的程度
-MIN_NATIVE = 8
+# 粗网格长边的三档取值
+COARSE_LONG_SIDES: tuple[int, ...] = (16, 32, 64)
+# 细网格相对粗网格的倍数
+SCALE = 4
+# 细网格长边切分的块数
+BLOCKS_PER_SIDE = 8
+# 每档的五种宽高比，以粗网格的 (高, 宽) 比值表示
+ASPECTS: tuple[tuple[float, str], ...] = (
+    (1.0, "1:1"),
+    (0.75, "4:3"),
+    (4 / 3, "3:4"),
+    (0.5, "2:1"),
+    (2.0, "1:2"),
+)
 
 
 @dataclass(frozen=True)
@@ -30,108 +44,86 @@ class Tier:
     """一个分辨率档位。"""
 
     index: int
-    grid: int
+    height: int
+    width: int
+    aspect: str
 
     @property
-    def cells(self) -> int:
-        return self.grid * self.grid
+    def coarse_height(self) -> int:
+        return self.height // SCALE
+
+    @property
+    def coarse_width(self) -> int:
+        return self.width // SCALE
+
+    @property
+    def block(self) -> int:
+        """细块的边长，取长边的八分之一。
+
+        实测插画在 256 网格下，块边长 64 时每块三到五千 token，32 时七百到一千四，
+        而全图 token 总量恒定在四万六千到七万三千之间，与块边长无关。取八分之一
+        让每块落在序列较短、编译与显存开销可控的区间。
+        """
+        return max(self.height, self.width) // BLOCKS_PER_SIDE
+
+    @property
+    def blocks_per_image(self) -> int:
+        rows = (self.height + self.block - 1) // self.block
+        cols = (self.width + self.block - 1) // self.block
+        return rows * cols
+
+    @property
+    def ratio(self) -> int:
+        return SCALE
 
 
-def crop_to_content(pixels: np.ndarray) -> np.ndarray:
-    """裁掉四周全透明的行与列。
+def _build_tiers() -> tuple[Tier, ...]:
+    """按「先分辨率、后宽高比」的顺序展开全部档位。"""
+    out: list[Tier] = []
+    index = 0
+    for long_side in COARSE_LONG_SIDES:
+        for height_ratio, label in ASPECTS:
+            coarse_height = max(1, round(long_side * height_ratio))
+            coarse_width = long_side
+            if height_ratio > 1:
+                # 竖图时高度成为长边
+                coarse_height = long_side
+                coarse_width = max(1, round(long_side / height_ratio))
+            out.append(
+                Tier(
+                    index=index,
+                    height=coarse_height * SCALE,
+                    width=coarse_width * SCALE,
+                    aspect=label,
+                )
+            )
+            index += 1
+    return tuple(out)
 
-    画布居中放置时四周的空白不属于内容，先裁掉再判断倍率与对齐，
-    模型就不必把「留白多少」也当成要学的东西。
+
+TIERS: tuple[Tier, ...] = _build_tiers()
+
+
+def tier_for_size(width: int, height: int) -> Tier:
+    """按源图尺寸与宽高比选档位。
+
+    分辨率由长边决定：长边落在哪个档位的长边之下，就取该档；超过最大档时取最大档。
+    比例取对数距离最近的一档，这样 2:1 与 1:2 被判为同等偏离 1:1。
     """
-    if not pixels.any():
-        return pixels
-    rows = np.flatnonzero(pixels.any(axis=1))
-    cols = np.flatnonzero(pixels.any(axis=0))
-    return pixels[rows[0] : rows[-1] + 1, cols[0] : cols[-1] + 1]
+    long_side = max(width, height)
+    family = max(TIERS[-1].height, TIERS[-1].width)
+    for tier in TIERS:
+        size = max(tier.height, tier.width)
+        if long_side <= size:
+            family = size
+            break
+
+    candidates = [tier for tier in TIERS if max(tier.height, tier.width) == family]
+    target = math.log(max(width / height, 1e-6))
+    return min(candidates, key=lambda tier: abs(math.log(tier.width / tier.height) - target))
 
 
-def _agreement(pixels: np.ndarray, scale: int) -> float | None:
-    """在给定倍率下，s×s 块内同色的比例；尺寸放不进整块时返回 None。"""
-    height, width = pixels.shape
-    if height < scale or width < scale:
-        return None
-    height -= height % scale
-    width -= width % scale
-    blocks = pixels[:height, :width].reshape(height // scale, scale, width // scale, scale)
-    first = np.broadcast_to(blocks[:, :1, :, :1], blocks.shape)
-    return float((blocks == first).mean())
-
-
-def detect_pixel_scale(pixels: np.ndarray, max_scale: int = 8, tolerance: float = 0.995) -> int:
-    """量出一张精灵图的像素倍率，返回 1…``max_scale``。
-
-    ``pixels`` 是 (H, W) 的整数标记图（0 表示透明，其余为颜色下标）。检测前先裁到
-    内容区：画布四周的留白会让整张图在任何倍率下都不满足分块同色，而留白本身
-    与画法无关。
-
-    取所有达标倍率中**最大**的那个。这一条来自实测：按最小达标倍率取时，与 AMBER
-    标注的 ``pixel_scale`` 一致率只有 53.4%，偏差全部集中在 4→2 与 6→2——四倍放大
-    的图在每个 2×2 块内也同色，所以 2 永远成立，取小值就系统性低估。取最大值后
-    一致率 99.9%（1,000 张里仅 1 张不同）。
-
-    容差取 0.995，容许千分之五的块不一致——放大后的边缘描边会出现单个像素的差异。
-    """
-    content = crop_to_content(pixels)
-    if content.size == 0:
-        return 1
-    for scale in range(max_scale, 1, -1):
-        agree = _agreement(content, scale)
-        if agree is not None and agree >= tolerance:
-            return scale
-    return 1
-
-
-def tier_for(scale: int, canvas: int = 64) -> Tier:
-    """把像素倍率映射到档位。
-
-    原生尺寸落在哪一档就取哪一档；超出最大档时取最大档。
-    """
-    native = canvas // max(1, scale)
-    for index, grid in enumerate(GRID_SIZES):
-        if native <= grid:
-            return Tier(index=index, grid=grid)
-    return Tier(index=len(GRID_SIZES) - 1, grid=GRID_SIZES[-1])
-
-
-def native_pixels(pixels: np.ndarray, scale: int) -> np.ndarray:
-    """按倍率把画布还原到原生像素图，取每块的首像素。"""
-    if scale <= 1:
-        return pixels
-    height, width = pixels.shape
-    height -= height % scale
-    width -= width % scale
-    return pixels[:height:scale, :width:scale]
-
-
-def fit_to_tier(pixels: np.ndarray, tier: Tier) -> np.ndarray:
-    """把原生像素图按整数倍放大后居中放进该档的网格。
-
-    输入是已经还原到原生尺寸的图，输出是 ``grid × grid`` 的标记图，0 为透明。
-    放大倍数取 ``tier.grid // max(h, w)`` 向下取整、至少 1；超出一档时裁掉多余部分。
-    """
-    height, width = pixels.shape
-    if height > tier.grid or width > tier.grid:
-        pixels = pixels[: tier.grid, : tier.grid]
-        height, width = pixels.shape
-    factor = max(1, tier.grid // max(height, width))
-    scaled = np.repeat(np.repeat(pixels, factor, axis=0), factor, axis=1)
-    out = np.zeros((tier.grid, tier.grid), dtype=pixels.dtype)
-    top = (tier.grid - scaled.shape[0]) // 2
-    left = (tier.grid - scaled.shape[1]) // 2
-    out[top : top + scaled.shape[0], left : left + scaled.shape[1]] = scaled
-    return out
-
-
-def grid_to_tier(pixels: np.ndarray, tier: Tier, canvas: int = 64) -> np.ndarray:
-    """从任意画布尺寸得到该档位的网格图：先量倍率、还原原生、再居中放大。"""
-    content = crop_to_content(pixels)
-    if content.size == 0:
-        return np.zeros((tier.grid, tier.grid), dtype=pixels.dtype)
-    scale = detect_pixel_scale(content)
-    native = native_pixels(content, scale)
-    return fit_to_tier(native, tier)
+def tier_by_index(index: int) -> Tier:
+    if not 0 <= index < len(TIERS):
+        raise IndexError(f"档位下标 {index} 超出范围 0…{len(TIERS) - 1}")
+    return TIERS[index]

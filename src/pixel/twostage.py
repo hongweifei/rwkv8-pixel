@@ -1,0 +1,121 @@
+"""两阶段的样本构建：整图粗生成与逐块细化。
+
+阶段一的样本直接编码整张粗网格图。阶段二的样本以一个细块为目标，
+并把该块在粗图上对应的区域放在前缀里作为条件。
+
+粗图与细块共用同一条网格坐标：细块边长 ``block``、放大倍数 ``ratio`` 时，
+它在粗网格上覆盖 ``block // ratio`` 见方的一块。档位决定这三个量，
+见 ``tiers``。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from .runs import MAX_RUN, encode_image
+from .tokens import TokenLayout
+
+
+@dataclass(frozen=True)
+class StageTwoSample:
+    """一个阶段二样本：粗图条件加上一块目标细图。"""
+
+    coarse: np.ndarray
+    fine: np.ndarray
+    origin: tuple[int, int]
+
+
+def coarse_region(
+    coarse: np.ndarray, top: int, left: int, block: int, ratio: int
+) -> np.ndarray:
+    """取细块在粗网格上对应的区域。
+
+    ``top`` 与 ``left`` 是细块在细网格上的像素坐标，除以 ``ratio`` 得到粗网格坐标。
+    """
+    size = max(1, block // ratio)
+    coarse_top = top // ratio
+    coarse_left = left // ratio
+    return coarse[coarse_top : coarse_top + size, coarse_left : coarse_left + size]
+
+
+def split_blocks(
+    fine: np.ndarray, coarse: np.ndarray, ratio: int, block: int
+) -> list[StageTwoSample]:
+    """把一张细网格图切成若干块，每块配上它在粗图上的对应区域。
+
+    宽高可以不同。网格尺寸不是块长的整数倍时，最后一行与最后一列取到边界为止，
+    允许块略小；``assemble`` 按记录的起点拼回，因此不会错位。
+    """
+    height, width = fine.shape
+    out: list[StageTwoSample] = []
+    for top in range(0, height, block):
+        for left in range(0, width, block):
+            piece = fine[top : top + block, left : left + block]
+            region = coarse_region(coarse, top, left, block, ratio)
+            out.append(StageTwoSample(coarse=region, fine=piece, origin=(top, left)))
+    return out
+
+
+def block_count(height: int, width: int, block: int) -> int:
+    """给定网格尺寸与块边长时，切分得到的块数。"""
+    return ((height + block - 1) // block) * ((width + block - 1) // block)
+
+
+def assemble(fine_height: int, fine_width: int, samples: list[StageTwoSample]) -> np.ndarray:
+    """把细化后的块拼回整图，未覆盖的位置为 0。"""
+    out = np.zeros((fine_height, fine_width), dtype=np.int64)
+    for sample in samples:
+        top, left = sample.origin
+        piece = sample.fine
+        out[top : top + piece.shape[0], left : left + piece.shape[1]] = piece
+    return out
+
+
+def encode_grid(layout: TokenLayout, grid: np.ndarray) -> list[int]:
+    """把一张网格图编码成游程 token，每行以 ROW_END 收尾。"""
+    sequence: list[int] = []
+    for runs in encode_image(grid, layout.n_color, MAX_RUN):
+        sequence.extend(runs)
+        sequence.append(layout.row_end)
+    return sequence
+
+
+def stage_one_sequence(
+    layout: TokenLayout, tier: int, words: list[int], grid: np.ndarray, max_tags: int
+) -> list[int]:
+    """阶段一的完整序列。"""
+    sequence: list[int] = [layout.bos, layout.grid_id(tier)]
+    sequence.extend(layout.tag_id(index) for index in words[:max_tags])
+    sequence.extend((layout.sep, layout.img_start))
+    sequence.extend(encode_grid(layout, grid))
+    sequence.extend((layout.img_end, layout.eos))
+    return sequence
+
+
+def stage_two_sequence(
+    layout: TokenLayout, tier: int, words: list[int], sample: StageTwoSample, max_tags: int
+) -> list[int]:
+    """阶段二的完整序列：粗图条件在前，细块目标在后。"""
+    sequence: list[int] = [layout.bos, layout.grid_id(tier)]
+    sequence.extend(layout.tag_id(index) for index in words[:max_tags])
+    sequence.extend((layout.sep, layout.coarse_start))
+    sequence.extend(encode_grid(layout, sample.coarse))
+    sequence.append(layout.coarse_end)
+    sequence.append(layout.img_start)
+    sequence.extend(encode_grid(layout, sample.fine))
+    sequence.extend((layout.img_end, layout.eos))
+    return sequence
+
+
+def image_span(layout: TokenLayout, sequence: np.ndarray) -> int:
+    """返回序列里图像段起点之后的位置偏移。
+
+    损失只从图像段的目标开始计算，条件段（词与粗图）一律屏蔽。阶段二有两个图像段，
+    只有细块那一段参与损失，因此这里返回细块的 IMG_START 下标。
+    """
+    positions = np.flatnonzero(sequence == layout.img_start)
+    if positions.size == 0:
+        raise ValueError("序列里没有 IMG_START")
+    return int(positions[-1])

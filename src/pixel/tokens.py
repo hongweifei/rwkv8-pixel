@@ -1,6 +1,6 @@
 """词表布局与结构标记。
 
-所有 token 落在一条线性词表里。布局按「码 → 结构 → 档位 → 词」排列::
+所有 token 落在一条线性词表里。布局按「码 → 结构 → 条件标记 → 词」排列::
 
     [0, n_color)                   调色板下标，直接查表得 RGB；0 号保留为透明
     [n_color, n_color + n_run)     游程长度 1…64
@@ -11,14 +11,26 @@
     … + 4                           PAD，补齐用，不参与损失
     … + 5                           IMG_START
     … + 6                           IMG_END
-    … + 7 …                         GRID，分辨率档位，每档一个
+    … + 7                           COARSE_START，阶段二的粗图区域起点
+    … + 8                           COARSE_END，粗图区域终点
+    … + 9 …                         GRID，分辨率档位，每档一个
     …                               TAG，描述里的词
 
-条件只有描述词与档位两项。分级在单一语料上是常量，放进条件段只会让每个位置喂给
-模型同一个值；内容（包括尺度）由描述词表达。
+两阶段共用同一份词表与同一个模型，差别只在序列形态。
 
-档位作为条件 token 放在 IMG_START 之前。这样图像段仍然只由颜色、长度与行尾三段
-组成，采样时把这三段打开即可，解码端不需要额外判断。
+阶段一生成 64 网格整图::
+
+    [BOS, 档位, 词…, SEP, IMG_START, 码…, IMG_END, EOS]
+
+阶段二以粗图为条件，把一个 64 见方的块细化到 256 网格::
+
+    [BOS, 档位, 词…, SEP, COARSE_START, 粗图码…, COARSE_END,
+     IMG_START, 细块码…, IMG_END, EOS]
+
+粗图区域是该块在 64 网格上对应的 16×16 区域，按行游程编码后放在前缀里。
+模型照常做因果预测，前段提供结构，后段是待生成的目标。
+
+分级与类别不进入条件段：分级在单一语料上是常量，类别信息由描述词表达。
 """
 
 from __future__ import annotations
@@ -64,8 +76,16 @@ class TokenLayout:
         return self.row_end + 6
 
     @property
+    def coarse_start(self) -> int:
+        return self.row_end + 7
+
+    @property
+    def coarse_end(self) -> int:
+        return self.row_end + 8
+
+    @property
     def grid_start(self) -> int:
-        return self.img_end + 1
+        return self.coarse_end + 1
 
     @property
     def tag_start(self) -> int:

@@ -10,11 +10,23 @@ from pixel.tokens import TokenLayout
 
 def test_special_tokens_are_distinct_and_ordered() -> None:
     layout = TokenLayout(n_color=1024, n_tag=100)
-    ids = [layout.row_end, layout.bos, layout.sep, layout.eos, layout.pad, layout.img_start, layout.img_end]
+    ids = [
+        layout.row_end,
+        layout.bos,
+        layout.sep,
+        layout.eos,
+        layout.pad,
+        layout.img_start,
+        layout.img_end,
+        layout.coarse_start,
+        layout.coarse_end,
+    ]
     assert len(set(ids)) == len(ids)
     assert ids == sorted(ids)
-    # 条件标记依次排在 IMG_END 之后：档位，然后是词
-    assert layout.grid_start == layout.img_end + 1
+    # 条件标记依次排在粗图标记之后：档位，然后是词
+    assert layout.coarse_start == layout.img_end + 1
+    assert layout.coarse_end == layout.coarse_start + 1
+    assert layout.grid_start == layout.coarse_end + 1
     assert layout.tag_start == layout.grid_start + layout.n_grid
     assert layout.vocab_size == layout.tag_start + 100
 
