@@ -1,0 +1,132 @@
+"""命令行入口。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated
+
+import typer
+
+app = typer.Typer(add_completion=False, help="像素画文本到图像模型")
+
+
+@app.command()
+def prepare(
+    source: Annotated[
+        list[str],
+        typer.Option(
+            "--source",
+            "-s",
+            help="数据源，格式 名字=目录，可重复。名字取 amber 或 danbooru，也可写 名字=目录:通配",
+        ),
+    ] = ["amber=data/amber"],
+    output: Annotated[Path, typer.Option(help="产物目录")] = Path("data/encoded"),
+    n_exact: Annotated[int, typer.Option(help="调色板精确段容量")] = 1024,
+    vocab_size: Annotated[int, typer.Option(help="描述词表容量")] = 4000,
+    limit: Annotated[int | None, typer.Option(help="最多处理多少张，用于快速试跑")] = None,
+    palette_samples: Annotated[int | None, typer.Option(help="统计调色板时每个分片最多取多少张")] = 3000,
+    workers: Annotated[int | None, typer.Option(help="编码进程数，缺省按 CPU 核数")] = None,
+) -> None:
+    """整理数据集：调色板、描述词表与按档位分组的游程编码缓存。"""
+    from .data.prepare import prepare as run
+    from .data.prepare import resolve_sources
+
+    entries = [_parse_source(text) for text in source]
+    run(
+        resolve_sources(entries),
+        output,
+        n_exact=n_exact,
+        vocab_size=vocab_size,
+        limit=limit,
+        palette_samples=palette_samples,
+        workers=workers,
+    )
+
+
+def _parse_source(text: str) -> dict:
+    """解析 ``名字=目录`` 或 ``名字=目录:通配``。"""
+    if "=" not in text:
+        raise typer.BadParameter(f"数据源要写成 名字=目录，收到 {text}")
+    name, rest = text.split("=", 1)
+    pattern = None
+    if ":" in rest:
+        rest, pattern = rest.rsplit(":", 1)
+    entry: dict = {"root": rest, "preset": name}
+    if pattern:
+        entry["pattern"] = pattern
+    return entry
+
+
+@app.command()
+def train(
+    config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/ar.yaml"),
+    epochs: Annotated[int | None, typer.Option(help="覆盖配置里的轮数")] = None,
+) -> None:
+    """训练自回归主干。"""
+    from .train_ar import train as run
+
+    run(config, epochs=epochs)
+
+
+@app.command()
+def resume(
+    config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/ar.yaml"),
+    checkpoint: Annotated[Path, typer.Option(help="断点文件")] = Path("out/ar/last.pt"),
+    epochs: Annotated[int | None, typer.Option(help="本段要跑多少轮")] = None,
+    weights_only: Annotated[bool, typer.Option(help="只载入权重，优化器与调度从零开始")] = False,
+) -> None:
+    """从断点续训。"""
+    from .train_ar import train as run
+
+    run(config, resume=checkpoint, weights_only=weights_only, epochs=epochs)
+
+
+@app.command()
+def sample(
+    config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/ar.yaml"),
+    checkpoint: Annotated[Path, typer.Option(help="权重文件")] = Path("out/ar/best.pt"),
+    prompt: Annotated[str, typer.Option(help="描述")] = "pixel art, creature, small green slime",
+    num: Annotated[int, typer.Option(help="生成张数")] = 8,
+    temperature: Annotated[float, typer.Option(help="采样温度")] = 0.9,
+    top_k: Annotated[int, typer.Option(help="截断到概率最高的前 k 个")] = 64,
+    seed: Annotated[int, typer.Option(help="随机种子")] = 0,
+    output: Annotated[Path, typer.Option(help="输出文件")] = Path("out/sample.png"),
+    grid: Annotated[int, typer.Option(help="输出网格边长，取 16、32 或 64")] = 64,
+    rating: Annotated[str, typer.Option(help="分级：general / sensitive / questionable / explicit")] = "general",
+    kind: Annotated[str, typer.Option(help="类别，如 creature、character、object")] = "unknown",
+) -> None:
+    """按描述生成像素画。"""
+    from .config import load_config
+    from .sampling import run_sample
+
+    run_sample(
+        load_config(config),
+        checkpoint,
+        prompt,
+        num=num,
+        temperature=temperature,
+        top_k=top_k,
+        seed=seed,
+        output=output,
+        grid=grid,
+        rating=rating,
+        kind=kind,
+    )
+
+
+@app.command()
+def reconstruct(
+    config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/ar.yaml"),
+    count: Annotated[int, typer.Option(help="重建多少张")] = 8,
+    seed: Annotated[int, typer.Option(help="随机种子")] = 0,
+    output: Annotated[Path, typer.Option(help="输出文件")] = Path("out/reconstruct.png"),
+) -> None:
+    """把数据集的游程编码解回像素图，检验编码是否无损。"""
+    from .config import load_config
+    from .sampling import run_reconstruct
+
+    run_reconstruct(load_config(config), count=count, seed=seed, output=output)
+
+
+if __name__ == "__main__":
+    app()

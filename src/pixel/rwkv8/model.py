@@ -1,0 +1,191 @@
+"""像素画自回归模型：以文本描述为条件，逐 token 生成游程编码的图像。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from ..tokens import TokenLayout
+from .block import RWKV8Block
+from .rosa import EmbedROSA, ROSAState, rosa_batch
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    layout: TokenLayout
+    d_model: int = 256
+    n_layer: int = 8
+    n_head: int = 4
+    ffn_ratio: float = 4.0
+    deepembed: bool = True
+    head_dim: int = 512
+    # 块内并行的时间步长。实测 128 是本机最优：更小块长带来更多小块矩阵乘，
+    # 这块只有 4 个 CU 的核显吃不满；更大块长让三角求解与注意力矩阵的开销超过收益
+    chunk: int = 128
+    grad_checkpoint: bool = True
+    rosa: bool = False
+
+    @property
+    def head_size(self) -> int:
+        return self.d_model // self.n_head
+
+
+class PixelLM(nn.Module):
+    """RWKV-8 主干 + 输出头。"""
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.emb = nn.Embedding(cfg.layout.vocab_size, cfg.d_model)
+        # 输出头比隐藏维宽：图像段要在这段词表上做 1024 类的选择，加宽投影能在
+        # 不增加主干深度的前提下提高这一段的判别力，代价只有 head_dim×d_model 的参数
+        self.head = nn.Linear(cfg.d_model, cfg.head_dim, bias=False)
+        self.out = nn.Linear(cfg.head_dim, cfg.layout.vocab_size, bias=False)
+        self.blocks = nn.ModuleList(
+            RWKV8Block(
+                cfg.d_model,
+                cfg.n_head,
+                cfg.ffn_ratio,
+                vocab_size=cfg.layout.vocab_size if cfg.deepembed else 0,
+                chunk=cfg.chunk,
+            )
+            for _ in range(cfg.n_layer)
+        )
+        self.ln_out = nn.LayerNorm(cfg.d_model)
+        self.rosa_emb = EmbedROSA(cfg.layout.vocab_size, cfg.d_model) if cfg.rosa else None
+
+    @property
+    def eos_target(self) -> int:
+        return self.cfg.layout.eos
+
+    def forward(
+        self,
+        idx: torch.Tensor,
+        targets: torch.Tensor | None = None,
+        loss_mask: torch.Tensor | None = None,
+        predicted: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        x = self.emb(idx)
+        if self.rosa_emb is not None:
+            # predicted 为 ROSA 给出的下一 token 预测；训练时由数据集预先算好并缓存
+            x = x + self.rosa_emb(rosa_batch(idx) if predicted is None else predicted)
+        recompute = self.cfg.grad_checkpoint and self.training and torch.is_grad_enabled()
+        for block in self.blocks:
+            if recompute:
+                x = torch.utils.checkpoint.checkpoint(block, x, idx, use_reentrant=False)
+            else:
+                x = block(x, idx)
+        logits = self.out(torch.nn.functional.silu(self.head(self.ln_out(x))))
+        if targets is None:
+            return logits
+
+        loss = F.cross_entropy(
+            logits.reshape(-1, logits.shape[-1]),
+            targets.reshape(-1),
+            ignore_index=-100,
+            reduction="none",
+        ).view(targets.shape)
+        if loss_mask is not None:
+            denom = loss_mask.sum().clamp(min=1)
+            loss = (loss * loss_mask).sum() / denom
+        else:
+            loss = loss.sum() / (targets != -100).sum().clamp(min=1)
+        return logits, loss
+
+    def init_state(self, batch: int, device, dtype) -> list[dict]:
+        return [block.init_state(batch, device, dtype) for block in self.blocks]
+
+    def step(self, tokens: torch.Tensor, states: list[dict], rosa_out: torch.Tensor | None = None) -> torch.Tensor:
+        """单 token 前向。tokens 形状 (B, 1)，返回 (B, 1, vocab) 的 logits。"""
+        x = self.emb(tokens)
+        if self.rosa_emb is not None:
+            if rosa_out is None:
+                rosa_out = rosa_batch(tokens)
+            x = x + self.rosa_emb(rosa_out)
+        for block, state in zip(self.blocks, states):
+            x = block.step(x, tokens, state)
+        return self.out(F.silu(self.head(self.ln_out(x))))
+
+    @torch.no_grad()
+    def generate_batch(
+        self,
+        prefix: torch.Tensor,
+        n_tokens: int,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        generator: torch.Generator | None = None,
+        stop_tokens: set[int] | None = None,
+        allowed_tokens: torch.Tensor | None = None,
+        min_tokens: dict[int, int] | None = None,
+        sample_rows: int = 32,
+    ) -> list[list[int]]:
+        """按批做增量采样，每个样本在遇到停止符后停止记录，返回各自的 token 序列。
+
+        allowed_tokens 是词表长度的布尔掩码，用于纯图像段采样时屏蔽文本与结构标记。
+        状态只前进一次，逐 token 的代价与已有长度无关；同批样本共享前缀长度。
+
+        采样在概率最高的 ``sample_rows`` 个候选上做：词表里 1,024 个调色板下标
+        与 16 个长度挤在一起，逐个 CPU 传一整个词表的概率是这块核显上最贵的
+        单步开销之一，截断到 32 个候选后 softmax 与多项式抽样都便宜一个量级。
+        """
+        stop = set(stop_tokens) if stop_tokens is not None else {self.eos_target}
+        self.eval()
+        device = prefix.device
+        batch, prefix_len = prefix.shape
+        states = self.init_state(batch, device, self.head.weight.dtype)
+
+        rosa = ROSAState() if self.rosa_emb is not None else None
+        codes: list[list[int]] = [[] for _ in range(batch)]
+        finished = [False] * batch
+
+        def advance(column: torch.Tensor, hint: torch.Tensor | None) -> torch.Tensor:
+            return self.step(column, states, hint)
+
+        rosa_hints = [rosa.push(int(token)) for token in prefix[:, 0].tolist()] if rosa else None
+        hint = torch.tensor(rosa_hints, dtype=torch.long, device=device).unsqueeze(1) if rosa else None
+        logits = None
+        for position in range(prefix_len):
+            column = prefix[:, position : position + 1]
+            logits = advance(column, hint)
+            if rosa is not None and position + 1 < prefix_len:
+                values = [rosa.push(int(token)) for token in prefix[:, position + 1].tolist()]
+                hint = torch.tensor(values, dtype=torch.long, device=device).unsqueeze(1)
+
+        for step in range(n_tokens):
+            scores = logits[:, -1].float()
+            if allowed_tokens is not None:
+                scores = scores.masked_fill(~allowed_tokens, float("-inf"))
+            if min_tokens:
+                for token, minimum in min_tokens.items():
+                    active = torch.tensor([len(codes[row]) < minimum for row in range(batch)], device=device)
+                    if not bool(active.any()):
+                        continue
+                    scores[active, token] = float("-inf")
+            scores = scores / max(temperature, 1e-5)
+            rows = min(sample_rows, scores.shape[-1])
+            values, indices = torch.topk(scores, rows, dim=-1)
+            probs = F.softmax(values, dim=-1)
+            picked = torch.multinomial(probs.cpu(), num_samples=1, generator=generator).to(device)
+            nxt = indices.gather(1, picked)
+            for row, token in enumerate(nxt[:, 0].tolist()):
+                if finished[row]:
+                    continue
+                # 停止符记入序列，调用方据此判断样本是否正常收尾
+                codes[row].append(token)
+                if token in stop:
+                    finished[row] = True
+            if all(finished):
+                break
+            hint = None
+            if rosa is not None:
+                values = [rosa.push(int(token)) for token in nxt[:, 0].tolist()]
+                hint = torch.tensor(values, dtype=torch.long, device=device).unsqueeze(1)
+            logits = advance(nxt, hint)
+
+        return codes
+
+    def parameter_count(self) -> int:
+        return sum(p.numel() for p in self.parameters())

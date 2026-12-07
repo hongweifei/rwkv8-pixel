@@ -1,0 +1,221 @@
+"""主干与模型的形状、因果性与增量推理测试。"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from pixel.rwkv8 import ModelConfig, PixelLM
+from pixel.tokens import TokenLayout
+
+
+def _layout() -> TokenLayout:
+    return TokenLayout(n_color=32, n_tag=16, max_run=64)
+
+
+def _model(rosa: bool = False, grad_checkpoint: bool = False) -> PixelLM:
+    cfg = ModelConfig(
+        layout=_layout(),
+        d_model=32,
+        n_layer=2,
+        n_head=2,
+        ffn_ratio=2.0,
+        deepembed=True,
+        head_dim=64,
+        chunk=8,
+        grad_checkpoint=grad_checkpoint,
+        rosa=rosa,
+    )
+    torch.manual_seed(0)
+    return PixelLM(cfg)
+
+
+def test_forward_shapes_and_loss() -> None:
+    model = _model()
+    layout = _layout()
+    tokens = torch.randint(0, layout.vocab_size, (3, 17))
+    targets = torch.randint(0, layout.vocab_size, (3, 17))
+    mask = torch.ones(3, 17)
+    logits, loss = model(tokens, targets, mask)
+    assert logits.shape == (3, 17, layout.vocab_size)
+    assert loss.ndim == 0 and torch.isfinite(loss)
+
+
+def test_padding_is_ignored_in_loss() -> None:
+    """补齐位置的 targets 为 −100，补多少都不应改变损失。"""
+    model = _model()
+    model.eval()
+    layout = _layout()
+    tokens = torch.randint(0, layout.vocab_size, (2, 12))
+    targets = torch.randint(0, layout.vocab_size, (2, 12))
+    with torch.no_grad():
+        _, base = model(tokens, targets)
+
+        padded_tokens = torch.cat([tokens, torch.full((2, 5), layout.pad)], dim=1)
+        padded_targets = torch.cat([targets, torch.full((2, 5), -100)], dim=1)
+        padded_mask = torch.cat([torch.ones(2, 12), torch.zeros(2, 5)], dim=1)
+        _, padded = model(padded_tokens, padded_targets, padded_mask)
+    assert torch.allclose(base, padded, atol=1e-6)
+
+
+def test_causality_prefix_does_not_change() -> None:
+    """改变序列尾部不应影响前面位置的输出。"""
+    model = _model()
+    model.eval()
+    layout = _layout()
+    tokens = torch.randint(0, layout.vocab_size, (1, 24))
+    altered = tokens.clone()
+    altered[0, 16:] = torch.randint(0, layout.vocab_size, (8,))
+    with torch.no_grad():
+        left = model(tokens)
+        right = model(altered)
+    assert torch.allclose(left[:, :16], right[:, :16], atol=1e-5), "前缀位置的输出被后续 token 影响"
+
+
+def test_incremental_matches_full_forward() -> None:
+    model = _model()
+    model.eval()
+    layout = _layout()
+    tokens = torch.randint(0, layout.vocab_size, (2, 20))
+    with torch.no_grad():
+        full = model(tokens)
+        states = model.init_state(2, tokens.device, model.head.weight.dtype)
+        steps = []
+        for position in range(tokens.shape[1]):
+            steps.append(model.step(tokens[:, position : position + 1], states))
+        incremental = torch.cat(steps, dim=1)
+    assert torch.allclose(full, incremental, atol=1e-4), (
+        f"增量推理与整段前向的最大偏差 {(full - incremental).abs().max():.2e}"
+    )
+
+
+def test_incremental_with_rosa() -> None:
+    model = _model(rosa=True)
+    model.eval()
+    layout = _layout()
+    tokens = torch.randint(0, layout.vocab_size, (2, 16))
+    with torch.no_grad():
+        full = model(tokens)
+        states = model.init_state(2, tokens.device, model.head.weight.dtype)
+        steps = []
+        for position in range(tokens.shape[1]):
+            steps.append(model.step(tokens[:, position : position + 1], states))
+        incremental = torch.cat(steps, dim=1)
+    assert torch.allclose(full, incremental, atol=1e-4)
+
+
+def test_rosa_embedding_starts_as_noop() -> None:
+    """嵌入表零初始化，带 ROSA 与不带 ROSA 的初始输出应一致。"""
+    plain = _model(rosa=False)
+    with_rosa = _model(rosa=True)
+    with_rosa.load_state_dict(plain.state_dict(), strict=False)
+    layout = _layout()
+    tokens = torch.randint(0, layout.vocab_size, (1, 12))
+    plain.eval()
+    with_rosa.eval()
+    with torch.no_grad():
+        assert torch.allclose(plain(tokens), with_rosa(tokens), atol=1e-6)
+
+
+def test_parameter_count_grows_with_deepembed() -> None:
+    layout = _layout()
+    small = PixelLM(
+        ModelConfig(layout=layout, d_model=32, n_layer=1, n_head=2, ffn_ratio=2.0, deepembed=False, head_dim=32)
+    )
+    large = PixelLM(
+        ModelConfig(layout=layout, d_model=32, n_layer=1, n_head=2, ffn_ratio=2.0, deepembed=True, head_dim=32)
+    )
+    difference = large.parameter_count() - small.parameter_count()
+    assert difference == layout.vocab_size * 32, "DeepEmbed 应恰好贡献 vocab_size × d_model 个参数"
+
+
+def test_generate_batch_respects_allowed_tokens() -> None:
+    model = _model()
+    layout = _layout()
+    start, stop = layout.image_slice
+    mask = torch.zeros(layout.vocab_size, dtype=torch.bool)
+    mask[start:stop] = True
+    prefix = torch.tensor([[layout.bos, layout.sep, layout.img_start]])
+    sequences = model.generate_batch(
+        prefix,
+        n_tokens=8,
+        temperature=1.0,
+        allowed_tokens=mask,
+        stop_tokens={layout.img_end},
+        generator=torch.Generator().manual_seed(0),
+    )
+    assert len(sequences) == 1
+    for token in sequences[0]:
+        assert start <= token < stop, f"生成了掩码之外的 token {token}"
+
+
+def test_generate_batch_records_stop_token() -> None:
+    """停止符记入返回序列，调用方据此判断样本是否正常收尾。"""
+    model = _model()
+    layout = _layout()
+    mask = torch.zeros(layout.vocab_size, dtype=torch.bool)
+    mask[layout.img_end] = True
+    prefix = torch.tensor([[layout.bos, layout.sep, layout.img_start]])
+    sequences = model.generate_batch(
+        prefix,
+        n_tokens=6,
+        allowed_tokens=mask,
+        stop_tokens={layout.img_end},
+        generator=torch.Generator().manual_seed(3),
+    )
+    assert sequences[0] == [layout.img_end]
+
+
+def test_generate_batch_truncates_without_stop_token() -> None:
+    model = _model()
+    layout = _layout()
+    start, stop = layout.image_slice
+    mask = torch.zeros(layout.vocab_size, dtype=torch.bool)
+    mask[start:stop] = True
+    mask[layout.img_end] = False
+    prefix = torch.tensor([[layout.bos, layout.sep, layout.img_start]])
+    sequences = model.generate_batch(
+        prefix,
+        n_tokens=5,
+        allowed_tokens=mask,
+        stop_tokens={layout.img_end},
+        generator=torch.Generator().manual_seed(0),
+    )
+    # 未命中停止符时只返回截断的序列，不会凭空补上停止符
+    assert len(sequences[0]) == 5
+    assert layout.img_end not in sequences[0]
+
+
+@pytest.mark.parametrize("n_layer", [1, 2])
+def test_grad_checkpoint_matches_plain(n_layer: int) -> None:
+    layout = _layout()
+    tokens = torch.randint(0, layout.vocab_size, (2, 9))
+    targets = torch.randint(0, layout.vocab_size, (2, 9))
+
+    def build(checkpoint: bool) -> PixelLM:
+        torch.manual_seed(11)
+        return PixelLM(
+            ModelConfig(
+                layout=layout,
+                d_model=32,
+                n_layer=n_layer,
+                n_head=2,
+                ffn_ratio=2.0,
+                head_dim=32,
+                chunk=4,
+                grad_checkpoint=checkpoint,
+            )
+        )
+
+    plain, checked = build(False), build(True)
+    checked.load_state_dict(plain.state_dict())
+    plain.train()
+    checked.train()
+    _, loss_plain = plain(tokens, targets)
+    loss_plain.backward()
+    _, loss_checked = checked(tokens, targets)
+    loss_checked.backward()
+
+    assert torch.allclose(loss_plain, loss_checked, atol=1e-6)
+    for (name, a), (_, b) in zip(plain.named_parameters(), checked.named_parameters()):
+        assert torch.allclose(a.grad, b.grad, atol=1e-6), f"{name} 的梯度在梯度检查点下不一致"

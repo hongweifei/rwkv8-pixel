@@ -1,0 +1,37 @@
+data: data/encoded
+output: out/ar
+device: auto
+raw: data/amber
+
+# 主干规模按本机（AMD Radeon 860M，4 CU，14 GiB 共享显存）实测定。
+# 这块核显的 bf16 矩阵乘只有 2.35 TFLOPS、内存带宽 34 GB/s，模型上到 20M 参数
+# 就明显吃不满；8 层 256 维、10.5M 是吞吐与容量的平衡点，实测约 4.7k token/s。
+d_model: 256
+n_layer: 8
+n_head: 4
+ffn_ratio: 4.0
+head_dim: 512
+# 块长 128 时一条 800 token 的序列只有 7 次串行迭代；再短会让小块矩阵乘主导耗时，
+# 再长则三角求解与注意力矩阵的二次项抬头（实测 32→128 快 1.55 倍，128→256 变慢）
+chunk: 128
+grad_checkpoint: true
+deepembed: true
+# ROSA 把游程序列里的重复显式摆到输入上，对像素画这种高度对齐的数据收益明显，
+# 代价是数据集侧一次性算好并缓存
+rosa: true
+
+# 序列长度中位 770、p90 1162（max_run 64、调色板 1024 色）；
+# 批 32 下各桶约 160 ms/步，10 万张每轮约 3000 步、2 小时
+epochs: 12
+batch_size: 32
+lr: 0.0015
+weight_decay: 0.01
+warmup_ratio: 0.03
+final_div_factor: 20
+grad_clip: 1.0
+bf16: true
+num_workers: 8
+log_interval: 20
+
+val_ratio: 0.02
+split_seed: 0

@@ -1,0 +1,268 @@
+"""训练自回归主干。
+
+时间步上的循环是 Python 的：分块并行的 WKV 每块一次迭代，块长 128 时一条 800 token
+的序列只有 7 次迭代，开销可忽略；真正的成本在 8 个块的矩阵乘上。
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+from .config import load_config
+from .data import LengthBucketSampler, TokenDataset, make_collate
+from .device import autocast_dtype, describe_device, maybe_autocast, peak_memory, resolve_device
+from .rwkv8 import ModelConfig, PixelLM
+from .visual import grid_image
+
+
+def build_model(config: dict, dataset: TokenDataset) -> PixelLM:
+    arch = ModelConfig(
+        layout=dataset.layout,
+        d_model=config["d_model"],
+        n_layer=config["n_layer"],
+        n_head=config["n_head"],
+        ffn_ratio=config["ffn_ratio"],
+        deepembed=config.get("deepembed", True),
+        head_dim=config.get("head_dim", 512),
+        chunk=config.get("chunk", 128),
+        grad_checkpoint=config.get("grad_checkpoint", True),
+        rosa=config.get("rosa", False),
+    )
+    return PixelLM(arch)
+
+
+def _loader(dataset: TokenDataset, batch_size: int, shuffle: bool, workers: int, seed: int) -> DataLoader:
+    pad = dataset.layout.pad
+    sampler = LengthBucketSampler(
+        dataset.lengths[dataset.indices],
+        batch_size,
+        shuffle=shuffle,
+        drop_last=shuffle,
+        seed=seed,
+    )
+    return DataLoader(
+        dataset,
+        batch_sampler=sampler,
+        num_workers=workers,
+        # Windows 的多进程要用 spawn，collate_fn 必须可被 pickle，不能传 lambda
+        collate_fn=make_collate(pad),
+        persistent_workers=workers > 0,
+    )
+
+
+def train(
+    config_path: Path,
+    resume: Path | None = None,
+    weights_only: bool = False,
+    epochs: int | None = None,
+) -> None:
+    config = load_config(config_path)
+    if epochs is not None:
+        # 从权重续训时按实际需要追加轮次，不必改配置文件
+        config["epochs"] = epochs
+    device = resolve_device(config.get("device", "auto"))
+    use_amp = bool(config.get("bf16", False))
+    data_root = Path(config["data"])
+    out_dir = Path(config["output"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    full = TokenDataset(data_root, rosa=config.get("rosa", False))
+    total = len(full)
+    generator = np.random.default_rng(config.get("split_seed", 0))
+    order = generator.permutation(total)
+    val_size = max(1, int(total * config.get("val_ratio", 0.02)))
+    val_indices = np.sort(order[:val_size])
+    train_indices = np.sort(order[val_size:])
+    train_set = TokenDataset(data_root, train_indices, rosa=config.get("rosa", False))
+    val_set = TokenDataset(data_root, val_indices, rosa=config.get("rosa", False))
+    lengths = full.lengths
+
+    workers = config.get("num_workers", 0)
+    loader = _loader(train_set, config["batch_size"], True, workers, config.get("split_seed", 0))
+    val_loader = _loader(val_set, config["batch_size"], False, min(workers, 2), config.get("split_seed", 0))
+
+    model = build_model(config, full).to(device)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=config["lr"], betas=(0.9, 0.95), weight_decay=config["weight_decay"]
+    )
+    total_steps = config["epochs"] * len(loader)
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer,
+        max_lr=config["lr"],
+        total_steps=total_steps,
+        pct_start=config["warmup_ratio"],
+        final_div_factor=config["final_div_factor"],
+    )
+
+    start_epoch = 0
+    best_val = float("inf")
+    if resume is not None:
+        # 断点文件含优化器状态，在 CPU 上读取再逐张量拷回，避免占用显存
+        state = torch.load(resume, map_location="cpu", weights_only=False)
+        model.load_state_dict(state["model"])
+        best_val = state.get("val_loss", float("inf"))
+        if weights_only:
+            print(f"仅载入 {resume} 的权重，优化器与学习率调度从零开始")
+        else:
+            optimizer.load_state_dict(state["optimizer"])
+            scheduler.load_state_dict(state["scheduler"])
+            start_epoch = state["epoch"] + 1
+        del state
+
+    print(
+        f"设备: {describe_device(device)}，参数量 {model.parameter_count() / 1e6:.2f}M，"
+        f"词表 {full.layout.vocab_size}，序列长度 {lengths.min()}~{lengths.max()}"
+        f"（中位 {int(np.median(lengths))}），训练 {len(train_indices)} / 验证 {len(val_indices)}，"
+        f"每轮 {len(loader)} 步"
+    )
+
+    def evaluate() -> float:
+        model.eval()
+        total_loss = 0.0
+        batches = 0
+        with torch.no_grad():
+            for batch in val_loader:
+                input_ids = batch["input_ids"].to(device, non_blocking=True)
+                targets = batch["targets"].to(device, non_blocking=True)
+                loss_mask = batch["loss_mask"].to(device, non_blocking=True)
+                predicted = batch["rosa"].to(device, non_blocking=True) if "rosa" in batch else None
+                with maybe_autocast(device, use_amp):
+                    _, loss = model(input_ids, targets, loss_mask, predicted)
+                total_loss += loss.item()
+                batches += 1
+        return total_loss / max(batches, 1)
+
+    scaler = torch.amp.GradScaler(device.type, enabled=autocast_dtype(device) == torch.float16)
+
+    for epoch in range(start_epoch, config["epochs"]):
+        model.train()
+        started = time.time()
+        total_loss = 0.0
+        window_loss = 0.0
+        window_tokens = 0
+        bad_steps = 0
+        progress = tqdm(loader, desc=f"第 {epoch + 1}/{config['epochs']} 轮", unit="步")
+        for step, batch in enumerate(progress, start=1):
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            targets = batch["targets"].to(device, non_blocking=True)
+            loss_mask = batch["loss_mask"].to(device, non_blocking=True)
+            predicted = batch["rosa"].to(device, non_blocking=True) if "rosa" in batch else None
+
+            with maybe_autocast(device, use_amp):
+                _, loss = model(input_ids, targets, loss_mask, predicted)
+
+            # 分块时间混合在极端序列上可能出现非有限值，跳过该步并计数，连续出现即停止
+            if not torch.isfinite(loss):
+                bad_steps += 1
+                optimizer.zero_grad(set_to_none=True)
+                scheduler.step()
+                progress.set_postfix(nan=bad_steps, lr=f"{scheduler.get_last_lr()[0]:.2e}")
+                if bad_steps >= 5:
+                    raise SystemExit(f"连续 {bad_steps} 步损失非有限值：降低 lr 或把 chunk 调小")
+                continue
+            bad_steps = 0
+
+            optimizer.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), config["grad_clip"])
+            scaler.step(optimizer)
+            scaler.update()
+            scheduler.step()
+
+            total_loss += loss.item()
+            window_loss += loss.item()
+            window_tokens += int(loss_mask.sum().item())
+            if step % config["log_interval"] == 0:
+                progress.set_postfix(
+                    loss=f"{window_loss / config['log_interval']:.4f}",
+                    tok_s=f"{window_tokens / config['log_interval']:.0f}",
+                    lr=f"{scheduler.get_last_lr()[0]:.2e}",
+                    mem=f"{peak_memory(device):.1f}G",
+                )
+                window_loss = 0.0
+                window_tokens = 0
+
+        epoch_loss = total_loss / step
+        val_loss = evaluate()
+        model.train()
+        state = {
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "epoch": epoch,
+            "train_loss": epoch_loss,
+            "val_loss": val_loss,
+            "arch": {
+                "d_model": model.cfg.d_model,
+                "n_layer": model.cfg.n_layer,
+                "n_head": model.cfg.n_head,
+                "ffn_ratio": model.cfg.ffn_ratio,
+                "deepembed": model.cfg.deepembed,
+                "head_dim": model.cfg.head_dim,
+                "chunk": model.cfg.chunk,
+                "rosa": model.cfg.rosa,
+            },
+            "meta": full.meta,
+            "val_indices": val_indices.tolist(),
+        }
+        torch.save(state, out_dir / "last.pt")
+        if math.isfinite(val_loss) and val_loss < best_val:
+            best_val = val_loss
+            torch.save(state, out_dir / "best.pt")
+        print(
+            f"第 {epoch + 1} 轮耗时 {time.time() - started:.0f}s，"
+            f"训练损失 {epoch_loss:.4f}，验证损失 {val_loss:.4f}，"
+            f"验证集每 token 比特 {val_loss / math.log(2):.3f}"
+        )
+        preview(model, full, out_dir, epoch + 1, device, use_amp, count=4)
+
+
+@torch.no_grad()
+def preview(
+    model: PixelLM,
+    dataset: TokenDataset,
+    out_dir: Path,
+    epoch: int,
+    device: torch.device,
+    use_amp: bool,
+    count: int = 4,
+) -> None:
+    """每轮末用训练集的几条描述生成图像，按各自档位解码后拼图。"""
+    from .sample import grid_to_rgba, sample_codes, sequence_to_grid
+
+    layout = dataset.layout
+    palette = np.load(dataset.root / "palette.npy")
+    picks = np.random.default_rng(epoch).choice(len(dataset), size=count, replace=False)
+    prefixes = []
+    grids = []
+    for index in picks:
+        sequence = dataset.sequence(int(index))
+        stop = int(np.flatnonzero(sequence == layout.img_start)[0])
+        prefixes.append(sequence[: stop + 1])
+        grids.append(dataset.grid_of(int(index)))
+    width = max(len(item) for item in prefixes)
+    batch = torch.full((count, width), layout.pad, dtype=torch.long)
+    for row, item in enumerate(prefixes):
+        batch[row, : len(item)] = torch.from_numpy(item.astype(np.int64))
+    sequences = sample_codes(
+        model,
+        batch.to(device),
+        device,
+        temperature=0.9,
+        top_k=64,
+        max_tokens=1600,
+        use_amp=use_amp,
+    )
+    images = []
+    for sequence, grid in zip(sequences, grids, strict=True):
+        codes, _ = sequence_to_grid(sequence, layout, grid)
+        images.append(grid_to_rgba(codes, palette, scale=max(1, 128 // grid)))
+    grid_image(images, out_dir / f"sample-epoch{epoch:03d}.png")

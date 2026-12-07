@@ -1,0 +1,108 @@
+[project]
+name = "pixel-lm"
+version = "0.1.0"
+description = "基于 RWKV-8 的 64×64 像素画文本到图像自回归模型"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "pyarrow>=16.0",
+    "pyyaml>=6.0",
+    "tqdm>=4.66",
+    "typer>=0.12",
+    "rich>=13.7",
+]
+
+# 加速后端按硬件拆成互斥的可选组：本机为 AMD Radeon 860M（gfx1152），走 ROCm 组。
+#   uv sync --extra rocm   AMD 机器
+#   uv sync --extra cuda   NVIDIA 机器
+#   uv sync --extra cpu    仅 CPU 的机器
+[project.optional-dependencies]
+cuda = ["torch>=2.8", "torchvision>=0.23"]
+cpu = ["torch>=2.8", "torchvision>=0.23"]
+rocm = [
+    "torch==2.14.0+rocm10.1.0",
+    "rocm-sdk-core==10.1.0",
+    "rocm-sdk-libraries==10.1.0",
+    "rocm-sdk-device-gfx1152==10.1.0",
+]
+
+[project.scripts]
+pixel = "pixel.cli:app"
+
+[[tool.uv.index]]
+name = "rocm"
+url = "https://stable.repo.amd.com/rocm/whl-next/"
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+
+[[tool.uv.index]]
+url = "https://mirrors.aliyun.com/pypi/simple/"
+default = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu128", extra = "cuda" },
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "rocm", extra = "rocm" },
+]
+torchvision = [
+    { index = "pytorch-cu128", extra = "cuda" },
+    { index = "pytorch-cpu", extra = "cpu" },
+]
+
+[tool.uv]
+package = true
+conflicts = [
+    [{ extra = "cuda" }, { extra = "rocm" }],
+    [{ extra = "cuda" }, { extra = "cpu" }],
+    [{ extra = "rocm" }, { extra = "cpu" }],
+]
+index-strategy = "unsafe-best-match"
+
+# ROCm 的 Windows 轮子在元数据里声明了 triton，而该索引只发布 Linux 版 triton。
+# 运行时并不加载它，这里按实际依赖集重新声明，只保留 ROCm 运行时与设备算子包。
+[[tool.uv.dependency-metadata]]
+name = "torch"
+version = "2.14.0+rocm10.1.0"
+requires-dist = [
+    "filelock",
+    "typing-extensions>=4.10.0",
+    "setuptools>=77.0.3",
+    "sympy>=1.13.3",
+    "networkx>=2.5.1",
+    "jinja2",
+    "fsspec>=0.8.5",
+    "rocm[libraries]~=10.1.0",
+    "rocm-bootstrap",
+    "amd-torch-device-gfx1152==2.14.0+rocm10.1.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pixel"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP"]
+
+[dependency-groups]
+dev = ["pytest>=9.0", "ruff>=0.17"]

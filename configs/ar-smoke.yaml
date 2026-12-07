@@ -1,0 +1,29 @@
+data: data/encoded
+output: out/ar-smoke
+device: auto
+raw: data/amber
+
+# 冒烟配置：规模与正式配置一致，只缩小数据规模与轮数，用来验证整条流水线能跑通
+d_model: 256
+n_layer: 8
+n_head: 4
+ffn_ratio: 4.0
+head_dim: 512
+chunk: 128
+grad_checkpoint: true
+deepembed: true
+rosa: true
+
+epochs: 2
+batch_size: 16
+lr: 0.0015
+weight_decay: 0.01
+warmup_ratio: 0.03
+final_div_factor: 20
+grad_clip: 1.0
+bf16: true
+num_workers: 0
+log_interval: 2
+
+val_ratio: 0.02
+split_seed: 0

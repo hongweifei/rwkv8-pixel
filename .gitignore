@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# 测试与工具缓存
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+# pytest 与 torch.compile 在项目根下留下的临时目录
+pytest-of-*/
+torchinductor_*/
+*.log
+
+# 数据。全部可从公开渠道重新下载，不进仓库：
+#   data/amber      AMBER Pixel64 的 parquet 分片
+#   data/danbooru   Danbooru2026 的元数据
+#   data/encoded    整理后的调色板、词表与编码缓存
+# 路径前面加斜杠只匹配仓库根目录，否则 src/pixel/data 也会被一起忽略
+/data/*
+!/data/README.md
+
+# 训练产物。权重动辄上百 MB，样例图每次训练都会变
+/out/*
+!/out/.gitkeep
+
+# 编辑器与系统
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
