@@ -19,6 +19,8 @@ htmlcov/
 pytest-of-*/
 torchinductor_*/
 *.log
+# 一次性测量脚本与输出
+scratch/
 
 # 数据。全部可从公开渠道重新下载，不进仓库：
 #   data/amber      AMBER Pixel64 的 parquet 分片
