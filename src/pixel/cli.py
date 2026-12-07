@@ -17,25 +17,27 @@ def prepare(
         typer.Option(
             "--source",
             "-s",
-            help="数据源，格式 名字=目录，可重复。名字取 amber 或 danbooru，也可写 名字=目录:通配",
+            help="数据源，格式 名字=目录，可重复。名字取 amber、illustration 或 danbooru",
         ),
     ] = ["amber=data/amber"],
     output: Annotated[Path, typer.Option(help="产物目录")] = Path("data/encoded"),
-    n_exact: Annotated[int, typer.Option(help="调色板精确段容量")] = 1024,
+    n_exact: Annotated[
+        int | None, typer.Option(help="调色板精确段容量，缺省按数据形态取默认值")
+    ] = None,
     vocab_size: Annotated[int, typer.Option(help="描述词表容量")] = 4000,
     limit: Annotated[int | None, typer.Option(help="最多处理多少张，用于快速试跑")] = None,
     palette_samples: Annotated[int | None, typer.Option(help="统计调色板时每个分片最多取多少张")] = 3000,
     workers: Annotated[int | None, typer.Option(help="编码进程数，缺省按 CPU 核数")] = None,
 ) -> None:
-    """整理数据集：调色板、描述词表与按档位分组的游程编码缓存。"""
+    """整理数据集：调色板、描述词表与两阶段的游程编码缓存。"""
+    from .data.prepare import N_EXACT, resolve_sources
     from .data.prepare import prepare as run
-    from .data.prepare import resolve_sources
 
     entries = [_parse_source(text) for text in source]
     run(
         resolve_sources(entries),
         output,
-        n_exact=n_exact,
+        n_exact=N_EXACT if n_exact is None else n_exact,
         vocab_size=vocab_size,
         limit=limit,
         palette_samples=palette_samples,

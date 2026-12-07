@@ -85,8 +85,8 @@ def _collect_colors(
 ) -> Counter[int]:
     """统计所有来源的精确颜色频次。
 
-    转换类来源必须先转成像素画再统计，否则调色板会被插画里那几万种过渡色撑满，
-    而实际编码的对象是转换后的少量离散色。
+    插画先按档位转成像素画再统计：直接统计原图会让调色板被几万种过渡色撑满，
+    而实际编码的对象是转换之后的离散色。
     """
     counts: Counter[int] = Counter()
     for root, spec, paths in resolved:
@@ -118,34 +118,66 @@ def _palette_from_counts(counts: Counter[int], n_exact: int, bits: int) -> np.nd
     """按频次取精确段，再接均匀格。"""
     return palette_from_counts(counts, n_exact, bits)
 
-def _read_table(path: Path, columns: list[str], limit: int | None) -> dict[str, list]:
-    """读取一个分片，返回按列组织的列表。
+def _read_table(
+    path: Path, columns: list[str], limit: int | None, skip: int = 0
+) -> dict[str, list]:
+    """读取一个分片的一段，返回按列组织的列表。
 
     parquet 是主格式；JSONL 用于标签与文件名分离的清单，逐行解析后转成同样的列结构。
+    ``skip`` 与 ``limit`` 一起划出本进程负责的行区间：JSONL 只有单个文件，
+    按行分段才能让多个进程并行，否则每个进程都要从头解析整个清单。
     """
     if path.suffix == ".jsonl":
         rows: list[dict] = []
+        seen = 0
         with path.open("r", encoding="utf-8") as handle:
             for line in handle:
-                if line.strip():
-                    rows.append(json.loads(line))
-        if limit is not None:
-            rows = rows[:limit]
+                if not line.strip():
+                    continue
+                seen += 1
+                if seen <= skip:
+                    continue
+                rows.append(json.loads(line))
+                if limit is not None and len(rows) >= limit:
+                    break
         return {name: [row.get(name) for row in rows] for name in columns}
 
     table = pq.read_table(path, columns=columns)
+    if skip:
+        table = table.slice(skip)
     if limit is not None:
         table = table.slice(0, limit)
     return {name: table[name].to_pylist() for name in columns}
 
 
-def _rows(root: Path, path: Path, spec: SourceSpec, limit: int | None) -> list[dict]:
-    """读取一个分片，返回统一的 {image, text} 列表。
+def _segments(path: Path, total: int | None, parts: int) -> list[tuple[int, int | None]]:
+    """把一份数据的行区间切成若干段，返回 (起点, 行数) 的列表。
 
-    ``image`` 是已经解码进内存的 RGBA 数组，文件句柄在读取后立即释放：
+    清单类文件（JSONL）按行切分，让多个进程各读一段；parquet 本身可以按行切片，
+    同样适用。
+    """
+    if parts <= 1:
+        return [(0, total)]
+    if path.suffix == ".jsonl":
+        with path.open("r", encoding="utf-8") as handle:
+            lines = sum(1 for line in handle if line.strip())
+    else:
+        lines = int(pq.ParquetFile(path).metadata.num_rows)
+    if total is not None:
+        lines = min(lines, total)
+    if lines == 0:
+        return []
+    size = (lines + parts - 1) // parts
+    return [(skip, min(size, lines - skip)) for skip in range(0, lines, size)]
+
+
+def _rows(root: Path, path: Path, spec: SourceSpec, limit: int | None, skip: int = 0) -> list[dict]:
+    """读取一个分片的一段，返回统一的 {pixels, text} 列表。
+
+    ``pixels`` 是已经解码进内存的 RGBA 数组，文件句柄在读取后立即释放：
     分片动辄上万张图，惰性打开的句柄会撞上系统的打开文件上限。
     """
-    columns_in = _read_table(path, [spec.image_column, spec.caption_column], limit)
+    columns_in = _read_table(path, [spec.image_column, spec.caption_column], limit, skip)
     images = columns_in[spec.image_column]
     texts = columns_in[spec.caption_column]
     out: list[dict] = []
@@ -190,13 +222,13 @@ class _Encoder:
 
     @classmethod
     def encode_shard(
-        cls, root: str, path: str, limit: int | None, spec: SourceSpec
+        cls, root: str, path: str, limit: int | None, skip: int, spec: SourceSpec
     ) -> tuple[list[np.ndarray], list[np.ndarray], int]:
-        """编码一个分片，返回 (阶段一序列列表, 阶段二序列列表, 张数)。"""
+        """编码一个分片的一段，返回 (阶段一序列列表, 阶段二序列列表, 张数)。"""
         if cls.mapper is None or cls.layout is None or cls.word_index is None:
             raise RuntimeError("编码器尚未初始化")
         mapper, layout, word_index = cls.mapper, cls.layout, cls.word_index
-        rows = _rows(Path(root), Path(path), spec, limit)
+        rows = _rows(Path(root), Path(path), spec, limit, skip)
 
         stage_one: list[np.ndarray] = []
         stage_two: list[np.ndarray] = []
@@ -281,9 +313,9 @@ class _Encoder:
 
 
 def _encode_worker(args: tuple):
-    root, path, limit, palette, n_exact, bits, vocab, layout, spec = args
+    root, path, limit, skip, palette, n_exact, bits, vocab, layout, spec = args
     _Encoder.setup(palette, n_exact, bits, vocab, layout)
-    return _Encoder.encode_shard(root, path, limit, spec) + (Path(path).name,)
+    return _Encoder.encode_shard(root, path, limit, skip, spec) + (Path(path).name,)
 
 
 # 内置的数据源描述，CLI 与配置按名字引用
@@ -327,12 +359,19 @@ def resolve_sources(entries: list[dict]) -> list[dict]:
     return out
 
 
-def build_vocab(specs: list[tuple[Path, SourceSpec, list[Path]]], size: int) -> list[str]:
-    """按词频截取词表。多个数据源共用一份，避免同义词各占一份下标。"""
+def build_vocab(
+    specs: list[tuple[Path, SourceSpec, list[Path]]], size: int, sample: int = 20000
+) -> list[str]:
+    """按词频截取词表。多个数据源共用一份，避免同义词各占一份下标。
+
+    词频只需要有代表性的样本：描述用词的长尾极长，数万条之后新增的词形基本都是
+    低频专名，落在截断之外。``sample`` 给出每个来源最多统计多少条。
+    """
     counts: Counter[str] = Counter()
     for _, spec, paths in specs:
+        per_file = max(1, sample // max(1, len(paths)))
         for path in paths:
-            column = _read_table(path, [spec.caption_column], None)[spec.caption_column]
+            column = _read_table(path, [spec.caption_column], per_file)[spec.caption_column]
             for text in column:
                 if not text:
                     continue
@@ -397,20 +436,19 @@ def prepare(
     (output / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
 
     layout = TokenLayout(n_color=len(palette), n_tag=len(vocab), n_grid=len(TIERS))
+    worker_count = max(1, workers if workers is not None else (os.cpu_count() or 1))
+
+    # 任务按「文件 × 行区间」切分。清单类数据源只有一个文件，按行切成多段才能
+    # 让多个进程并行；parquet 有多个文件时每片本身已经足够大，不再细分
     jobs: list[tuple] = []
     for root, spec, paths in resolved:
-        jobs.extend(
-            (str(root), str(path), None, palette, n_exact, bits, vocab, layout, spec)
-            for path in paths
-        )
+        per_file = None if limit is None else max(1, limit // max(1, len(paths)))
+        for path in paths:
+            for skip, take in _segments(path, per_file, worker_count):
+                jobs.append(
+                    (str(root), str(path), take, skip, palette, n_exact, bits, vocab, layout, spec)
+                )
 
-    # limit 是全局预算，按均分给每个分片一份
-    if limit is not None:
-        per_shard = max(1, limit // max(1, len(jobs)))
-        jobs = [(job[0], job[1], per_shard, *job[3:]) for job in jobs]
-
-    worker_count = workers if workers is not None else min(len(jobs), os.cpu_count() or 1)
-    worker_count = max(1, worker_count)
     print(f"[3/4] 编码图像（{len(jobs)} 个分片，{worker_count} 个进程）", flush=True)
 
     results: list[tuple] = []
