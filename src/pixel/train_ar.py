@@ -218,6 +218,7 @@ def train(
         bad_steps = 0
         progress = tqdm(loader, desc=f"第 {epoch + 1}/{config['epochs']} 轮", unit="步")
         optimizer.zero_grad(set_to_none=True)
+        pending = 0
         for step, batch in enumerate(progress, start=1):
             input_ids = batch["input_ids"].to(device, non_blocking=True)
             targets = batch["targets"].to(device, non_blocking=True)
@@ -227,11 +228,13 @@ def train(
             with maybe_autocast(device, use_amp):
                 _, loss = model(input_ids, targets, loss_mask, predicted)
 
-            # 分块时间混合在极端序列上可能出现非有限值，跳过该步并计数，连续出现即停止
+            # 分块时间混合在极端序列上可能出现非有限值。跳过该步并计数，
+            # 连续出现即停止。梯度累积中途遇到非有限值要整批作废：
+            # 只清梯度会让后半段的梯度失去前半段的配对，等价于用半个批更新
             if not torch.isfinite(loss):
                 bad_steps += 1
                 optimizer.zero_grad(set_to_none=True)
-                scheduler.step()
+                pending = 0
                 progress.set_postfix(nan=bad_steps, lr=f"{scheduler.get_last_lr()[0]:.2e}")
                 if bad_steps >= 5:
                     raise SystemExit(f"连续 {bad_steps} 步损失非有限值：降低 lr 或把 chunk 调小")
@@ -241,13 +244,15 @@ def train(
             # 梯度累积：把若干个小批的梯度加在一起再更新一次，显存按单批占用，
             # 有效批大小按累积步数放大。除以累积步数让损失尺度与单批一致
             scaler.scale(loss / accumulate).backward()
-            if step % accumulate == 0:
+            pending += 1
+            if pending >= accumulate:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), config["grad_clip"])
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
                 scheduler.step()
+                pending = 0
 
             total_loss += loss.item()
             window_loss += loss.item()

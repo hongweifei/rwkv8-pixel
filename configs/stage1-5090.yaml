@@ -27,7 +27,7 @@ epochs: 8
 token_budget: 32768
 max_batch: 32
 accumulate: 2
-lr: 0.0012
+lr: 0.0006
 weight_decay: 0.01
 warmup_ratio: 0.03
 final_div_factor: 20
