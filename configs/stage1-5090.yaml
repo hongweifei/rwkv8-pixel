@@ -21,8 +21,8 @@ compile: false
 # 每轮七千万 token。实测序列二千、批十六时 29.5k tok/s，序列三千五百、批八时 22.8k；
 # 批十六配最长样本会撑爆显存，因此批八并以累积两步保持等效批十六。
 epochs: 20
-batch_size: 8
-accumulate: 2
+batch_size: 4
+accumulate: 4
 lr: 0.0012
 weight_decay: 0.01
 warmup_ratio: 0.03

@@ -7,8 +7,14 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from pathlib import Path
+
+# 显存分配策略必须在导入 torch 之前设置。序列长度在一轮之内变化，反复申请与释放
+# 大块显存会产生碎片；可扩展显存段让分配器把相邻的空闲块合并，避免总量够用却
+# 申请不到连续空间
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np
 import torch
