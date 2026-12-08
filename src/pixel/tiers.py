@@ -110,17 +110,42 @@ def tier_for_size(width: int, height: int) -> Tier:
     分辨率由长边决定：长边落在哪个档位的长边之下，就取该档；超过最大档时取最大档。
     比例取对数距离最近的一档，这样 2:1 与 1:2 被判为同等偏离 1:1。
     """
+    return _tier_at_family(width, height, _family_for(width, height))
+
+
+def _family_for(width: int, height: int) -> int:
+    """长边对应的档位边长。"""
     long_side = max(width, height)
-    family = max(TIERS[-1].height, TIERS[-1].width)
     for tier in TIERS:
         size = max(tier.height, tier.width)
         if long_side <= size:
-            family = size
-            break
+            return size
+    return max(TIERS[-1].height, TIERS[-1].width)
 
+
+def _tier_at_family(width: int, height: int, family: int) -> Tier:
+    """在指定分辨率档里按比例选最接近的一档。"""
     candidates = [tier for tier in TIERS if max(tier.height, tier.width) == family]
     target = math.log(max(width / height, 1e-6))
     return min(candidates, key=lambda tier: abs(math.log(tier.width / tier.height) - target))
+
+
+def tiers_for_size(width: int, height: int, levels: int | None = None) -> list[Tier]:
+    """给出这张图应当产出的全部档位，从最大分辨率往下取 ``levels`` 档。
+
+    同一张插画可以缩放到更小的分辨率档：缩小是真正的降采样，得到的是该尺寸下
+    应有的细节量，与源图直接放在那里等价。默认取全部三档，让每个分辨率都有样本。
+    """
+    chosen: list[Tier] = [tier_for_size(width, height)]
+    families = sorted({max(tier.height, tier.width) for tier in TIERS}, reverse=True)
+    current = max(chosen[0].height, chosen[0].width)
+    for family in families:
+        if family >= current:
+            continue
+        chosen.append(_tier_at_family(width, height, family))
+    if levels is not None:
+        chosen = chosen[:levels]
+    return chosen
 
 
 def tier_by_index(index: int) -> Tier:

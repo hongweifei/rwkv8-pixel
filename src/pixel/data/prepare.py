@@ -36,7 +36,7 @@ from PIL import Image
 from ..convert import PixelizeOptions, pixelize
 from ..palette import UNIFORM_BITS, PaletteMapper, palette_from_counts, save_palette
 from ..runs import MAX_RUN
-from ..tiers import TIERS, tier_for_size
+from ..tiers import TIERS, tiers_for_size
 from ..tokens import TokenLayout
 from ..twostage import split_blocks, stage_one_sequence, stage_two_sequence
 
@@ -68,6 +68,8 @@ class SourceSpec:
     is_illustration: bool = False
     # 插画转像素画时的每图颜色上限，0 表示交给全局调色板
     convert_colors: int = 0
+    # 每张图产出几个分辨率档。1 表示只取源尺寸对应的档，None 表示全部
+    tier_levels: int | None = None
 
 
 def tokenize(text: str) -> list[str]:
@@ -86,7 +88,8 @@ def _collect_colors(
     """统计所有来源的精确颜色频次。
 
     插画先按档位转成像素画再统计：直接统计原图会让调色板被几万种过渡色撑满，
-    而实际编码的对象是转换之后的离散色。
+    而实际编码的对象是转换之后的离散色。每个档位都要统计，小档位的颜色分布
+    与大档位不同，漏掉会让该档位编码时找不到合适的代表色。
     """
     counts: Counter[int] = Counter()
     for root, spec, paths in resolved:
@@ -94,23 +97,29 @@ def _collect_colors(
             rows = _rows(root, path, spec, limit_per_file)
             for row in rows:
                 pixels = row["pixels"]
-                if spec.is_illustration:
-                    # 插画先按档位缩成像素画再统计，否则调色板会被几万种过渡色撑满
-                    tier = tier_for_size(pixels.shape[1], pixels.shape[0])
-                    image = Image.fromarray(pixels, mode="RGBA")
-                    image = pixelize(
+                if not spec.is_illustration:
+                    opaque = pixels[..., 3] > 0
+                    if opaque.any():
+                        values = pixels[opaque][:, :3].astype(np.int64)
+                        keys = (values[:, 0] << 16) | (values[:, 1] << 8) | values[:, 2]
+                        counts.update(Counter(keys.tolist()))
+                    continue
+
+                image = Image.fromarray(pixels, mode="RGBA")
+                for tier in tiers_for_size(*image.size, levels=spec.tier_levels):
+                    small = pixelize(
                         image,
                         PixelizeOptions(
                             grid=max(tier.height, tier.width), colors=spec.convert_colors
                         ),
                     )
-                    pixels = np.asarray(image)
-                opaque = pixels[..., 3] > 0
-                if not opaque.any():
-                    continue
-                values = pixels[opaque][:, :3].astype(np.int64)
-                keys = (values[:, 0] << 16) | (values[:, 1] << 8) | values[:, 2]
-                counts.update(Counter(keys.tolist()))
+                    array = np.asarray(small)
+                    opaque = array[..., 3] > 0
+                    if not opaque.any():
+                        continue
+                    values = array[opaque][:, :3].astype(np.int64)
+                    keys = (values[:, 0] << 16) | (values[:, 1] << 8) | values[:, 2]
+                    counts.update(Counter(keys.tolist()))
     return counts
 
 
@@ -235,34 +244,37 @@ class _Encoder:
         for row in rows:
             pixels = row["pixels"]
             image = Image.fromarray(pixels, mode="RGBA")
-            tier = tier_for_size(*image.size)
-            # 普通插画先缩到档位网格；本身画在网格上的数据由 _codes 直接规整
-            source = image
-            if spec.is_illustration:
-                source = pixelize(
-                    image,
-                    PixelizeOptions(grid=max(tier.height, tier.width), colors=spec.convert_colors),
-                )
-            fine = cls._codes(source, mapper, tier.width, tier.height)
-            # 粗图由细图按块取代表色得到，阶段一在粗网格上整图生成
-            coarse = cls._downsample(fine, tier.coarse_height, tier.coarse_width)
-
             words = tokenize_tags(row["text"]) if spec.caption_is_tags else tokenize(row["text"])
             tag_ids = [word_index[word] for word in words if word in word_index]
 
-            stage_one.append(
-                np.asarray(
-                    stage_one_sequence(layout, tier.index, tag_ids, coarse, MAX_TAGS),
-                    dtype=np.int32,
-                )
-            )
-            for sample in split_blocks(fine, coarse, tier.ratio, tier.block):
-                stage_two.append(
+            # 一张图产出多个分辨率档：缩小是真正的降采样，得到的是该尺寸应有的细节量。
+            # 这样每个档位都有样本，多分辨率才真正生效
+            for tier in tiers_for_size(*image.size, levels=spec.tier_levels):
+                source = image
+                if spec.is_illustration:
+                    source = pixelize(
+                        image,
+                        PixelizeOptions(
+                            grid=max(tier.height, tier.width), colors=spec.convert_colors
+                        ),
+                    )
+                fine = cls._codes(source, mapper, tier.width, tier.height)
+                # 粗图由细图按块取代表色得到，阶段一在粗网格上整图生成
+                coarse = cls._downsample(fine, tier.coarse_height, tier.coarse_width)
+
+                stage_one.append(
                     np.asarray(
-                        stage_two_sequence(layout, tier.index, tag_ids, sample, MAX_TAGS),
+                        stage_one_sequence(layout, tier.index, tag_ids, coarse, MAX_TAGS),
                         dtype=np.int32,
                     )
                 )
+                for sample in split_blocks(fine, coarse, tier.ratio, tier.block):
+                    stage_two.append(
+                        np.asarray(
+                            stage_two_sequence(layout, tier.index, tag_ids, sample, MAX_TAGS),
+                            dtype=np.int32,
+                        )
+                    )
 
         return stage_one, stage_two, len(stage_one)
 
@@ -418,6 +430,7 @@ def prepare(
             caption_is_tags=entry.get("caption_is_tags", False),
             is_illustration=entry.get("is_illustration", False),
             convert_colors=entry.get("convert_colors", 0),
+            tier_levels=entry.get("tier_levels"),
         )
         root = Path(entry["root"])
         paths = sorted(root.glob(spec.pattern))

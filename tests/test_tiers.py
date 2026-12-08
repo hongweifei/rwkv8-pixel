@@ -4,7 +4,15 @@ from __future__ import annotations
 
 import pytest
 
-from pixel.tiers import ASPECTS, COARSE_LONG_SIDES, SCALE, TIERS, tier_by_index, tier_for_size
+from pixel.tiers import (
+    ASPECTS,
+    COARSE_LONG_SIDES,
+    SCALE,
+    TIERS,
+    tier_by_index,
+    tier_for_size,
+    tiers_for_size,
+)
 
 
 def test_tier_count_matches_families_times_aspects() -> None:
@@ -98,6 +106,37 @@ def test_aspect_is_symmetric_for_landscape_and_portrait() -> None:
 def test_tier_by_index_roundtrip() -> None:
     for tier in TIERS:
         assert tier_by_index(tier.index) is tier
+
+
+def test_tiers_for_size_covers_every_family() -> None:
+    """一张大图应当产出全部三个分辨率档，让每个档位都有样本。"""
+    tiers = tiers_for_size(576, 576)
+    assert [max(tier.height, tier.width) for tier in tiers] == [256, 128, 64]
+    # 比例保持一致
+    assert all(tier.aspect == "1:1" for tier in tiers)
+
+
+def test_tiers_for_size_keeps_aspect_across_families() -> None:
+    tiers = tiers_for_size(576, 432)
+    assert all(tier.aspect == "4:3" for tier in tiers)
+    assert [max(tier.height, tier.width) for tier in tiers] == [256, 128, 64]
+
+
+def test_tiers_for_size_skips_larger_families() -> None:
+    """小图不应被放大到超过自身细节的档位。"""
+    tiers = tiers_for_size(96, 96)
+    assert [max(tier.height, tier.width) for tier in tiers] == [128, 64]
+
+
+def test_tiers_for_size_respects_level_limit() -> None:
+    assert len(tiers_for_size(576, 576, levels=1)) == 1
+    assert [max(tier.height, tier.width) for tier in tiers_for_size(576, 576, levels=2)] == [256, 128]
+
+
+def test_tiers_for_size_starts_from_native_tier() -> None:
+    """第一档必须与单独选档的结果一致。"""
+    for width, height in ((576, 576), (576, 432), (432, 576), (576, 288), (288, 576)):
+        assert tiers_for_size(width, height)[0] is tier_for_size(width, height)
 
 
 def test_tier_by_index_rejects_out_of_range() -> None:
