@@ -61,7 +61,7 @@ def _parse_source(text: str) -> dict:
 
 @app.command()
 def train(
-    config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/ar.yaml"),
+    config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/stage1-5090.yaml"),
     epochs: Annotated[int | None, typer.Option(help="覆盖配置里的轮数")] = None,
     stage: Annotated[int, typer.Option(help="阶段：1 生成粗网格整图，2 细化细块")] = 1,
 ) -> None:
@@ -73,8 +73,8 @@ def train(
 
 @app.command()
 def resume(
-    config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/ar.yaml"),
-    checkpoint: Annotated[Path, typer.Option(help="断点文件")] = Path("out/ar/last.pt"),
+    config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/stage1-5090.yaml"),
+    checkpoint: Annotated[Path, typer.Option(help="断点文件")] = Path("out/stage1/last.pt"),
     epochs: Annotated[int | None, typer.Option(help="本段要跑多少轮")] = None,
     weights_only: Annotated[bool, typer.Option(help="只载入权重，优化器与调度从零开始")] = False,
     stage: Annotated[int, typer.Option(help="阶段：1 生成粗网格整图，2 细化细块")] = 1,
@@ -87,15 +87,16 @@ def resume(
 
 @app.command()
 def sample(
-    config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/ar.yaml"),
-    checkpoint: Annotated[Path, typer.Option(help="权重文件")] = Path("out/ar/best.pt"),
-    prompt: Annotated[str, typer.Option(help="描述")] = "pixel art, creature, small green slime",
+    config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/stage1-5090.yaml"),
+    checkpoint: Annotated[Path, typer.Option(help="权重文件")] = Path("out/stage1/best.pt"),
+    prompt: Annotated[str, typer.Option(help="描述")] = "1girl long hair blue eyes smile",
     num: Annotated[int, typer.Option(help="生成张数")] = 8,
     temperature: Annotated[float, typer.Option(help="采样温度")] = 0.9,
     top_k: Annotated[int, typer.Option(help="截断到概率最高的前 k 个")] = 64,
     seed: Annotated[int, typer.Option(help="随机种子")] = 0,
     output: Annotated[Path, typer.Option(help="输出文件")] = Path("out/sample.png"),
-    grid: Annotated[int, typer.Option(help="输出网格边长，取 16、32 或 64")] = 64,
+    length: Annotated[int, typer.Option(help="目标长边，取 64、128 或 256")] = 256,
+    aspect: Annotated[str, typer.Option(help="宽高比，取 1:1、4:3、3:4、2:1 或 1:2")] = "1:1",
 ) -> None:
     """按描述生成像素画。"""
     from .config import load_config
@@ -110,13 +111,14 @@ def sample(
         top_k=top_k,
         seed=seed,
         output=output,
-        grid=grid,
+        length=length,
+        aspect=aspect,
     )
 
 
 @app.command()
 def reconstruct(
-    config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/ar.yaml"),
+    config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/stage1-5090.yaml"),
     count: Annotated[int, typer.Option(help="重建多少张")] = 8,
     seed: Annotated[int, typer.Option(help="随机种子")] = 0,
     output: Annotated[Path, typer.Option(help="输出文件")] = Path("out/reconstruct.png"),

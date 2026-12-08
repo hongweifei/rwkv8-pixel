@@ -1,0 +1,9 @@
+# 文本统一用 LF，检出时不随平台转换，避免不同系统上出现整文件差异
+* text=auto eol=lf
+
+# 二进制文件不做换行与差异处理
+*.png binary
+*.jpg binary
+*.npy binary
+*.pt binary
+*.parquet binary
