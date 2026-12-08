@@ -1,23 +1,28 @@
-data: data/encoded
+data: data/two-stage
 output: out/stage1
 device: auto
 
 # 阶段一：在每个档位的粗网格上生成整图。
-# 粗网格边长取 16、32、64，配五种比例，共十五档；最长的样本是 64×64 粗网格。
+# 粗网格边长取 16、32、64，配五种比例，共十五档；最长的样本约七千七百 token。
 d_model: 512
 n_layer: 12
 n_head: 8
 ffn_ratio: 4.0
 head_dim: 768
-# 块长 128。5090 上编译后实测：块长 128、批 16 时 52.3k tok/s，峰值 2.9 GiB
 chunk: 128
 grad_checkpoint: true
 deepembed: true
 rosa: true
-compile: true
 
-epochs: 30
-batch_size: 16
+# 不启用 torch.compile。词表两万四千余、参数两亿四千万、序列数千时，
+# 编译单个形状要八分钟以上仍未完成，而关闭后首次调用只要一点七秒。
+compile: false
+
+# 每轮七千万 token。实测序列二千、批十六时 29.5k tok/s，序列三千五百、批八时 22.8k；
+# 批十六配最长样本会撑爆显存，因此批八并以累积两步保持等效批十六。
+epochs: 20
+batch_size: 8
+accumulate: 2
 lr: 0.0012
 weight_decay: 0.01
 warmup_ratio: 0.03

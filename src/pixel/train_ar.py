@@ -66,13 +66,19 @@ def _loader(
 def _compile(model: PixelLM, device: torch.device) -> tuple[object, bool]:
     """在 CUDA 上编译模型。
 
-    不加约束的 ``torch.compile`` 会为每个新的序列长度重新编译，实测第一次迭代就要
-    154 秒。放开动态形状（``dynamic=True``）在本模型的梯度检查点与自定义 autograd
-    组合下会触发 dynamo 内部断言（``lift_tracked_freevar_to_input``），这条路走不通。
+    编译把固定形状的批次提速一倍以上，代价是每个新形状要编译一次。词表两万四千余、
+    参数两亿四千万时，单个数千 token 的形状编译八分钟以上仍未完成，因此本项目的
+    配置都关闭编译；``FIXED_SHAPES`` 仍保留，供较小词表的实验使用。
 
-    所以改为在数据侧把形状固定下来：``FixedShapeCollate`` 把每批补齐到固定的若干种
-    长度之一，形状种类有限，编译只发生几次。默认形状见 ``FIXED_SHAPES``。
+    不加约束的 ``torch.compile`` 会为每个新的序列长度重新编译。放开动态形状
+    （``dynamic=True``）在本模型的梯度检查点与自定义 autograd 组合下会触发 dynamo
+    内部断言，这条路走不通。
     """
+    if device.type != "cuda" or torch.version.hip:
+        print("compile 只在 CUDA 上启用，当前后端跳过")
+        return model, False
+    torch._dynamo.config.cache_size_limit = 64
+    return torch.compile(model), True
     if device.type != "cuda" or torch.version.hip:
         print("compile 只在 CUDA 上启用，当前后端跳过")
         return model, False
@@ -83,8 +89,8 @@ def _compile(model: PixelLM, device: torch.device) -> tuple[object, bool]:
 # 训练时补齐到的固定序列长度。按语料的长度分布取，覆盖中位数到 p95。
 # 阶段一的样本是整张粗网格，比阶段二的长，两套分开给出。超过最大档的批次按最大档补齐。
 FIXED_SHAPES: dict[int, tuple[int, ...]] = {
-    1: (512, 1024, 2048, 3072, 4096),
-    2: (256, 512, 1024, 1536, 2560),
+    1: (512, 1024, 2048, 3584, 5120),
+    2: (256, 512, 1024, 2048),
 }
 
 
@@ -117,8 +123,9 @@ def train(
     lengths = full.lengths
 
     workers = config.get("num_workers", 0)
-    # 开启编译时把形状固定到有限的几档，否则每个新长度都要重新编译一次
-    shapes = FIXED_SHAPES[stage] if config.get("compile", False) else None
+    # 补齐到固定的若干档。开启编译时它能避免为每个长度重新编译；关闭编译时它同样
+    # 必要：不固定形状就要把整批补齐到批内最长，一条长样本会让整批多占数倍显存。
+    shapes = FIXED_SHAPES[stage]
     loader = _loader(
         train_set, config["batch_size"], True, workers, config.get("split_seed", 0), shapes
     )
@@ -130,7 +137,9 @@ def train(
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=config["lr"], betas=(0.9, 0.95), weight_decay=config["weight_decay"]
     )
-    total_steps = config["epochs"] * len(loader)
+    accumulate = max(1, int(config.get("accumulate", 1)))
+    # 调度器按参数更新的次数计：梯度累积若干小批才算一次更新
+    total_steps = config["epochs"] * max(1, len(loader) // accumulate)
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
         optimizer,
         max_lr=config["lr"],
@@ -194,6 +203,7 @@ def train(
         window_tokens = 0
         bad_steps = 0
         progress = tqdm(loader, desc=f"第 {epoch + 1}/{config['epochs']} 轮", unit="步")
+        optimizer.zero_grad(set_to_none=True)
         for step, batch in enumerate(progress, start=1):
             input_ids = batch["input_ids"].to(device, non_blocking=True)
             targets = batch["targets"].to(device, non_blocking=True)
@@ -214,13 +224,16 @@ def train(
                 continue
             bad_steps = 0
 
-            optimizer.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), config["grad_clip"])
-            scaler.step(optimizer)
-            scaler.update()
-            scheduler.step()
+            # 梯度累积：把若干个小批的梯度加在一起再更新一次，显存按单批占用，
+            # 有效批大小按累积步数放大。除以累积步数让损失尺度与单批一致
+            scaler.scale(loss / accumulate).backward()
+            if step % accumulate == 0:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), config["grad_clip"])
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+                scheduler.step()
 
             total_loss += loss.item()
             window_loss += loss.item()
