@@ -103,7 +103,7 @@ def run_sample(
         codes, rows = sequence_to_grid(sequence, layout, grid)
         images.append(grid_to_rgba(codes, palette))
         print(f"  完成 {rows}/{grid} 行")
-    grid_image(images, output, columns=min(4, num), scale=max(1, 256 // grid))
+    grid_image(images, output, columns=min(4, num))
     for index, image in enumerate(images):
         Image.fromarray(image).save(output.with_name(f"{output.stem}-{index:02d}.png"))
     print(f"已写出 {output}")
@@ -158,10 +158,5 @@ def run_reconstruct(
         pairs.append((rebuilt, rebuilt))
         opaque = int((rebuilt[..., 3] > 0).sum())
         print(f"样本 {int(index)}: 档位 {grid}，{rows} 行，不透明像素 {opaque}，重编码一致={same}")
-    grid_image(
-        [pair[0] for pair in pairs],
-        output,
-        columns=min(4, len(pairs)),
-        scale=max(1, 256 // max(grids)),
-    )
+    grid_image([pair[0] for pair in pairs], output, columns=min(4, len(pairs)))
     print(f"已写出 {output}")

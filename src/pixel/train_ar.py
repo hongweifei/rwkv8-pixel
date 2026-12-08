@@ -344,7 +344,8 @@ def preview(
     images = []
     for sequence, (height_px, width_px) in zip(sequences, sizes, strict=True):
         codes, _ = sequence_to_grid(sequence, layout, height_px, width_px)
-        scale = max(1, 192 // max(height_px, width_px))
+        # 放大到短边约二百像素，各档位的图在预览里尺寸接近，便于横向比较
+        scale = max(1, 192 // min(height_px, width_px))
         images.append(grid_to_rgba(codes, palette, scale=scale))
     grid_image(images, out_dir / f"stage{dataset.stage}-epoch{epoch:03d}.png")
 
