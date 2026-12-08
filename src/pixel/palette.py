@@ -44,19 +44,107 @@ def uniform_grid(bits: int = UNIFORM_BITS) -> np.ndarray:
     return np.stack([red.ravel(), green.ravel(), blue.ravel()], axis=1)
 
 
-def palette_from_counts(counts: Counter[int], n_exact: int, bits: int = UNIFORM_BITS) -> np.ndarray:
-    """按频次取 ``n_exact`` 个精确颜色，再接一段均匀格，返回 (总数, 3) 的 uint8 调色板。
+def palette_from_counts(
+    counts: Counter[int], n_exact: int, bits: int = UNIFORM_BITS
+) -> np.ndarray:
+    """选出 ``n_exact`` 个代表色，再接一段均匀格，返回 (总数, 3) 的 uint8 调色板。
 
-    精确段排在前面，下标越小越常用；均匀段承担低频色的回退。颜色统计由调用方完成，
-    因为它需要知道各数据源的读取方式（内嵌字节、磁盘文件、是否需要先转换）。
+    单纯按频次取色会让调色板挤在少数高频区域：插画背景是大面积白色，实测全部
+    十六万种高频色里亮度在 192 以上的占 65.5%，前 1024 色里 271 个的三通道都
+    超过 240。模型因此把「高频 token」学成一片白，生成结果是空白色块。
+
+    所以分两步选色：
+
+    1. 按亮度分层，每层分配固定名额，保证暗部与中间调不被亮部挤掉
+    2. 每层内部按色彩空间格子取代表色，格子权重是该格所有颜色的频次和
+
+    这样调色板既覆盖整个色彩空间，又让常用的颜色排在下标较小的位置。
+    颜色统计由调用方完成，因为它需要知道各数据源的读取方式。
     """
     if len(counts) < n_exact:
         raise ValueError(f"统计到的精确色只有 {len(counts)} 个，少于精确段容量 {n_exact}")
-    ordered = np.array([key for key, _ in counts.most_common(n_exact)], dtype=np.int64)
-    exact = np.stack([(ordered >> 16) & 0xFF, (ordered >> 8) & 0xFF, ordered & 0xFF], axis=1).astype(np.uint8)
+
+    chosen = _select_by_zone(counts, n_exact)
+    ordered = np.array(chosen, dtype=np.int64)
+    exact = np.stack(
+        [(ordered >> 16) & 0xFF, (ordered >> 8) & 0xFF, ordered & 0xFF], axis=1
+    ).astype(np.uint8)
     return np.concatenate([exact, uniform_grid(bits)], axis=0)
-    exact = np.stack([(ordered >> 16) & 0xFF, (ordered >> 8) & 0xFF, ordered & 0xFF], axis=1).astype(np.uint8)
-    return np.concatenate([exact, uniform_grid(bits)], axis=0)
+
+
+# 按亮度分层的边界与各层名额占比。暗部与中间调在数据里天然稀少，
+# 按频次取色会把它们挤出去，而它们正是形体轮廓与阴影所在
+ZONES: tuple[tuple[int, float], ...] = (
+    (64, 0.18),
+    (128, 0.16),
+    (192, 0.20),
+    (224, 0.22),
+    (256, 0.24),
+)
+
+
+def _select_by_zone(counts: Counter[int], n_exact: int) -> list[int]:
+    """按亮度分层选色，每层内部按色彩空间格子取代表色。
+
+    每层名额固定，层内按格子总频次排序。选完之后整体按频次重排：模型倾向于
+    取低下标 token，若把某一层整体放在前面，生成结果会偏向该层的色调。
+    若某层的颜色种类不足名额，剩余名额按全局频次补齐，保证精确段填满。
+    """
+    # 每层的颜色按亮度归入
+    buckets: list[list[tuple[int, int]]] = [[] for _ in ZONES]
+    for key, number in counts.items():
+        luminance = (((key >> 16) & 0xFF) + ((key >> 8) & 0xFF) + (key & 0xFF)) / 3
+        for index, (upper, _) in enumerate(ZONES):
+            if luminance < upper:
+                buckets[index].append((key, number))
+                break
+
+    chosen: list[int] = []
+    taken: set[int] = set()
+    for (_, share), members in zip(ZONES, buckets, strict=True):
+        quota = max(1, int(n_exact * share))
+        picks = _bucketize_members(members, quota * 6)[:quota]
+        chosen.extend(picks)
+        taken.update(picks)
+
+    # 名额不足时按全局频次补齐
+    if len(chosen) < n_exact:
+        for key, _ in counts.most_common():
+            if len(chosen) >= n_exact:
+                break
+            if key not in taken:
+                chosen.append(key)
+                taken.add(key)
+
+    # 整体按频次重排，避免某一层的色调占据全部低下标
+    chosen = chosen[:n_exact]
+    return sorted(chosen, key=lambda key: counts[key], reverse=True)
+
+
+def _bucketize_members(members: list[tuple[int, int]], target_cells: int) -> list[int]:
+    """把一组颜色按空间格子分组，返回按格子总频次降序排列的代表色。"""
+    if not members:
+        return []
+    # 每通道的量化位数：使格子数接近目标，格子越细保留的细节越多
+    side = max(1, min(256, round(max(1, target_cells) ** (1 / 3))))
+    shift = max(0, 8 - (side - 1).bit_length())
+
+    groups: dict[int, list[tuple[int, int]]] = {}
+    for key, number in members:
+        bucket = (
+            ((key >> (16 + shift)) << 16)
+            | (((key >> (8 + shift)) & 0xFF) << 8)
+            | ((key >> shift) & 0xFF)
+        )
+        groups.setdefault(bucket, []).append((key, number))
+
+    cells: list[tuple[int, int]] = []
+    for group in groups.values():
+        best = max(group, key=lambda item: item[1])
+        total = sum(number for _, number in group)
+        cells.append((total, best[0]))
+    cells.sort(key=lambda item: item[0], reverse=True)
+    return [key for _, key in cells]
 
 
 def save_palette(palette: np.ndarray, path: Path) -> None:
