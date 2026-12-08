@@ -49,13 +49,78 @@ def test_padding_is_ignored_in_loss() -> None:
     tokens = torch.randint(0, layout.vocab_size, (2, 12))
     targets = torch.randint(0, layout.vocab_size, (2, 12))
     with torch.no_grad():
-        _, base = model(tokens, targets)
+        # 两侧都用掩码，避免把「有无掩码」的差异算成补齐的差异
+        _, base = model(tokens, targets, torch.ones(2, 12))
 
         padded_tokens = torch.cat([tokens, torch.full((2, 5), layout.pad)], dim=1)
         padded_targets = torch.cat([targets, torch.full((2, 5), -100)], dim=1)
         padded_mask = torch.cat([torch.ones(2, 12), torch.zeros(2, 5)], dim=1)
         _, padded = model(padded_tokens, padded_targets, padded_mask)
     assert torch.allclose(base, padded, atol=1e-6)
+
+
+def test_length_tokens_are_downweighted() -> None:
+    """长度码在损失里的权重低于其他 token。
+
+    游程编码下一条长游程只占两个 token 却覆盖整行，不降权时模型会偏好大游程，
+    输出退化为大块单色。
+    """
+    layout = _layout()
+    cfg = ModelConfig(
+        layout=layout,
+        d_model=32,
+        n_layer=1,
+        n_head=2,
+        ffn_ratio=2.0,
+        head_dim=64,
+        chunk=8,
+        grad_checkpoint=False,
+        length_weight=0.25,
+    )
+    model = PixelLM(cfg)
+    length_token = layout.n_color + 10
+    colour_token = 5
+    targets = torch.tensor([[colour_token, length_token, colour_token, length_token]])
+    weights = model._length_weight(targets)
+    assert weights[0, 0] == 1.0
+    assert weights[0, 1] == pytest.approx(0.25)
+    assert weights[0, 2] == 1.0
+    assert weights[0, 3] == pytest.approx(0.25)
+
+
+def test_row_end_is_not_downweighted() -> None:
+    """行尾不是长度码，权重保持为一。"""
+    layout = _layout()
+    cfg = ModelConfig(
+        layout=layout, d_model=32, n_layer=1, n_head=2, ffn_ratio=2.0,
+        head_dim=64, chunk=8, grad_checkpoint=False, length_weight=0.25,
+    )
+    model = PixelLM(cfg)
+    targets = torch.tensor([[layout.row_end, layout.img_end, layout.eos]])
+    weights = model._length_weight(targets)
+    assert torch.all(weights == 1.0)
+
+
+def test_downweighting_changes_loss() -> None:
+    """长游程占多数的序列，降权后损失与不降权不同。"""
+    layout = _layout()
+    common = dict(
+        layout=layout, d_model=32, n_layer=1, n_head=2, ffn_ratio=2.0,
+        head_dim=64, chunk=8, grad_checkpoint=False,
+    )
+    torch.manual_seed(0)
+    plain = PixelLM(ModelConfig(length_weight=1.0, **common))
+    weighted = PixelLM(ModelConfig(length_weight=0.05, **common))
+    weighted.load_state_dict(plain.state_dict())
+
+    tokens = torch.randint(0, layout.vocab_size, (1, 10))
+    # 目标以长度码为主
+    targets = torch.full((1, 10), layout.n_color + 20)
+    mask = torch.ones(1, 10)
+    with torch.no_grad():
+        _, without = plain(tokens, targets, mask)
+        _, with_weight = weighted(tokens, targets, mask)
+    assert not torch.allclose(without, with_weight, atol=1e-4)
 
 
 def test_causality_prefix_does_not_change() -> None:

@@ -45,6 +45,7 @@ def load(checkpoint: Path, device: torch.device):
             chunk=arch["chunk"],
             grad_checkpoint=False,
             rosa=arch["rosa"],
+            length_weight=arch.get("length_weight", 0.3),
         )
     )
     model.load_state_dict(state["model"])

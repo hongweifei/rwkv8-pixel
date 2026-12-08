@@ -27,6 +27,9 @@ class ModelConfig:
     chunk: int = 128
     grad_checkpoint: bool = True
     rosa: bool = False
+    # 长度码在损失里的权重。游程编码下长游程只需两个 token 就覆盖整行，
+    # 不降权时模型会偏好大游程，输出退化为大块单色
+    length_weight: float = 0.3
 
     @property
     def head_size(self) -> int:
@@ -89,11 +92,27 @@ class PixelLM(nn.Module):
             reduction="none",
         ).view(targets.shape)
         if loss_mask is not None:
-            denom = loss_mask.sum().clamp(min=1)
-            loss = (loss * loss_mask).sum() / denom
+            # 长度码降权：游程编码下一条长度很长的游程只占两个 token，
+            # 却覆盖几十个像素，不降权时模型会倾向用少数大游程铺满整行，
+            # 输出退化为大块单色。真实数据的单色行只占百分之一上下
+            weights = loss_mask * self._length_weight(targets)
+            denom = weights.sum().clamp(min=1)
+            loss = (loss * weights).sum() / denom
         else:
             loss = loss.sum() / (targets != -100).sum().clamp(min=1)
         return logits, loss
+
+    def _length_weight(self, targets: torch.Tensor) -> torch.Tensor:
+        """长度码的损失权重，其余 token 为一。
+
+        长度码落在 ``[n_color, n_color + max_run)``。权重越小，模型越不能靠
+        单条长游程取巧，必须把行拆成更多段才能拟合细节。
+        补齐位置的目标是 −100，不落在长度码区间，权重保持为一，
+        由调用方乘上的 ``loss_mask`` 负责屏蔽。
+        """
+        layout = self.cfg.layout
+        is_length = (targets >= layout.n_color) & (targets < layout.row_end)
+        return torch.where(is_length, self.cfg.length_weight, 1.0)
 
     def init_state(self, batch: int, device, dtype) -> list[dict]:
         return [block.init_state(batch, device, dtype) for block in self.blocks]

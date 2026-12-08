@@ -40,6 +40,7 @@ def build_model(config: dict, dataset: TokenDataset) -> PixelLM:
         chunk=config.get("chunk", 128),
         grad_checkpoint=config.get("grad_checkpoint", True),
         rosa=config.get("rosa", False),
+        length_weight=config.get("length_weight", 0.3),
     )
     return PixelLM(arch)
 
@@ -286,6 +287,7 @@ def train(
                 "head_dim": arch.head_dim,
                 "chunk": arch.chunk,
                 "rosa": arch.rosa,
+                "length_weight": arch.length_weight,
             },
             "meta": full.meta,
             "stage": stage,
