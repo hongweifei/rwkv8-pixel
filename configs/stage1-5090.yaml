@@ -19,11 +19,14 @@ rosa: true
 # 编译单个形状要八分钟以上仍未完成，而关闭后首次调用只要一点七秒。
 compile: false
 
-# 六万条样本，每轮约一亿一千六百万 token。实测序列二千、批十六时 29.5k tok/s；
-# 批十六配最长样本会撑爆显存，因此批四并以累积四步保持等效批十六。
+# 六万条样本，每轮约一亿 token。按 token 预算出批：每批约三万两千 token，
+# 短样本给大批、长样本给小批。实测序列一千、批四只有 14.0k tok/s，批十六到 34.9k，
+# 批三十二到 36.6k；固定样本数会让短样本吃不满算力。
+# 补齐到 128 的整数倍而非少数固定档，补齐浪费从 1.28 倍降到 1.04 倍。
 epochs: 8
-batch_size: 4
-accumulate: 4
+token_budget: 32768
+max_batch: 32
+accumulate: 2
 lr: 0.0012
 weight_decay: 0.01
 warmup_ratio: 0.03

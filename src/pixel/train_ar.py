@@ -46,26 +46,33 @@ def build_model(config: dict, dataset: TokenDataset) -> PixelLM:
 
 def _loader(
     dataset: TokenDataset,
-    batch_size: int,
+    token_budget: int,
     shuffle: bool,
     workers: int,
     seed: int,
-    shapes: tuple[int, ...] | None = None,
+    max_batch: int,
+    multiple: int,
 ) -> DataLoader:
+    """按 token 预算出批的数据加载器。
+
+    每批的 token 数大致恒定，批大小随样本长度浮动：短样本给大批，长样本给小批。
+    GPU 的算力利用率由每步 token 数决定，固定样本数会让短样本吃不满算力。
+    """
     pad = dataset.layout.pad
     sampler = LengthBucketSampler(
         dataset.lengths[dataset.indices],
-        batch_size,
+        token_budget,
         shuffle=shuffle,
         drop_last=shuffle,
         seed=seed,
+        max_batch=max_batch,
     )
     return DataLoader(
         dataset,
         batch_sampler=sampler,
         num_workers=workers,
         # Windows 的多进程要用 spawn，collate_fn 必须可被 pickle，不能传 lambda
-        collate_fn=make_collate(pad, shapes),
+        collate_fn=make_collate(pad, multiple),
         persistent_workers=workers > 0,
     )
 
@@ -74,7 +81,7 @@ def _compile(model: PixelLM, device: torch.device) -> tuple[object, bool]:
 
     编译把固定形状的批次提速一倍以上，代价是每个新形状要编译一次。词表两万四千余、
     参数两亿四千万时，单个数千 token 的形状编译八分钟以上仍未完成，因此本项目的
-    配置都关闭编译；``FIXED_SHAPES`` 仍保留，供较小词表的实验使用。
+    配置都关闭编译。
 
     不加约束的 ``torch.compile`` 会为每个新的序列长度重新编译。放开动态形状
     （``dynamic=True``）在本模型的梯度检查点与自定义 autograd 组合下会触发 dynamo
@@ -85,19 +92,6 @@ def _compile(model: PixelLM, device: torch.device) -> tuple[object, bool]:
         return model, False
     torch._dynamo.config.cache_size_limit = 64
     return torch.compile(model), True
-    if device.type != "cuda" or torch.version.hip:
-        print("compile 只在 CUDA 上启用，当前后端跳过")
-        return model, False
-    torch._dynamo.config.cache_size_limit = 64
-    return torch.compile(model), True
-
-
-# 训练时补齐到的固定序列长度。按语料的长度分布取，覆盖中位数到 p95。
-# 阶段一的样本是整张粗网格，比阶段二的长，两套分开给出。超过最大档的批次按最大档补齐。
-FIXED_SHAPES: dict[int, tuple[int, ...]] = {
-    1: (512, 1024, 2048, 3584, 5120),
-    2: (256, 512, 1024, 2048),
-}
 
 
 def train(
@@ -129,14 +123,28 @@ def train(
     lengths = full.lengths
 
     workers = config.get("num_workers", 0)
-    # 补齐到固定的若干档。开启编译时它能避免为每个长度重新编译；关闭编译时它同样
-    # 必要：不固定形状就要把整批补齐到批内最长，一条长样本会让整批多占数倍显存。
-    shapes = FIXED_SHAPES[stage]
+    # 每批的 token 预算与单批样本上限。预算按实测吞吐取：每步约三万两千 token 时
+    # 吞吐接近峰值，批再大收益很小而显存吃紧
+    token_budget = int(config.get("token_budget", 32768))
+    max_batch = int(config.get("max_batch", 32))
+    multiple = int(config.get("pad_multiple", 128))
     loader = _loader(
-        train_set, config["batch_size"], True, workers, config.get("split_seed", 0), shapes
+        train_set,
+        token_budget,
+        True,
+        workers,
+        config.get("split_seed", 0),
+        max_batch,
+        multiple,
     )
     val_loader = _loader(
-        val_set, config["batch_size"], False, min(workers, 2), config.get("split_seed", 0), shapes
+        val_set,
+        token_budget,
+        False,
+        min(workers, 2),
+        config.get("split_seed", 0),
+        max_batch,
+        multiple,
     )
 
     model = build_model(config, full).to(device)

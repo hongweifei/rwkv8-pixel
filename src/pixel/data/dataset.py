@@ -110,101 +110,119 @@ class TokenDataset(Dataset):
 
 
 class LengthBucketSampler(Sampler[list[int]]):
-    """按长度分桶出批。
+    """按长度分桶、按 token 预算出批。
 
-    先按长度排序，在 ``bucket_multiplier × batch_size`` 的窗口内打乱再切批，最后打乱批序。
-    这样同批长度接近、补齐浪费最小，又不会每批都固定在同一段长度上。
+    先按长度排序，在相邻窗口内打乱，再按「每批 token 数大致恒定」切批：
+    短样本的批更大，长样本的批更小。GPU 的算力利用率由每步的 token 数决定，
+    固定样本数会让短样本的批吃不满算力。实测序列一千、批四只有 14.0k tok/s，
+    批十六到 34.9k，因此按 token 预算出批是短样本上提速的关键。
+
+    ``max_batch`` 限制单批样本数，避免极短样本把批撑得过大而拖慢单步；
+    ``min_batch`` 保证长样本也有足够并行度。
     """
 
     def __init__(
         self,
         lengths: np.ndarray,
-        batch_size: int,
+        token_budget: int,
         shuffle: bool = True,
         drop_last: bool = True,
         seed: int = 0,
         bucket_multiplier: int = 50,
+        max_batch: int = 32,
+        min_batch: int = 1,
     ) -> None:
         self.lengths = np.asarray(lengths)
-        self.batch_size = batch_size
+        self.token_budget = max(1, int(token_budget))
         self.shuffle = shuffle
         self.drop_last = drop_last
         self.seed = seed
         self.bucket_multiplier = bucket_multiplier
+        self.max_batch = max_batch
+        self.min_batch = min_batch
 
-    def __len__(self) -> int:
-        if self.drop_last:
-            return len(self.lengths) // self.batch_size
-        return int(np.ceil(len(self.lengths) / self.batch_size))
-
-    def __iter__(self):
-        generator = np.random.default_rng(self.seed)
-        order = np.argsort(self.lengths, kind="stable")
-        window = self.bucket_multiplier * self.batch_size
+    def _batches(self, order: np.ndarray, generator: np.random.Generator) -> list[list[int]]:
+        """在打乱后的顺序上按 token 预算切批。"""
+        window = max(1, len(order) // max(1, self.bucket_multiplier))
         batches: list[list[int]] = []
         for start in range(0, len(order), window):
             piece = order[start : start + window]
             if self.shuffle:
                 piece = generator.permutation(piece)
-            for offset in range(0, len(piece) - self.batch_size + 1, self.batch_size):
-                batches.append(piece[offset : offset + self.batch_size].tolist())
-        if not self.drop_last:
-            # 尾部不足一批的样本单独成一批，验证集用得到
-            consumed = sum(len(batch) for batch in batches)
-            remainder = [int(index) for index in order[consumed:]]
-            if remainder:
-                batches.append(remainder)
+            current: list[int] = []
+            tokens = 0
+            for index in piece:
+                length = int(self.lengths[index])
+                # 加入这一条会超出预算时先收批；单条超过预算时自成一批
+                if current and (
+                    tokens + length > self.token_budget or len(current) >= self.max_batch
+                ):
+                    if len(current) >= self.min_batch or not self.drop_last:
+                        batches.append(current)
+                    current = []
+                    tokens = 0
+                current.append(int(index))
+                tokens += length
+            if current and (len(current) >= self.min_batch or not self.drop_last):
+                batches.append(current)
+        return batches
+
+    def __len__(self) -> int:
+        # 批数与样本长度分布有关，按一次遍历的实际结果给出
+        return len(self._batches(np.arange(len(self.lengths)), np.random.default_rng(self.seed)))
+
+    def __iter__(self):
+        generator = np.random.default_rng(self.seed)
+        order = np.argsort(self.lengths, kind="stable")
+        batches = self._batches(order, generator)
         if self.shuffle:
             batches = [batches[index] for index in generator.permutation(len(batches))]
         yield from batches
 
 
-def make_collate(pad: int, shapes: tuple[int, ...] | None = None):
+def make_collate(pad: int, multiple: int = 128):
     """返回一个可被 pickle 的补齐函数。
 
     Windows 的多进程用 spawn 启动子进程，DataLoader 要把 collate_fn 序列化后传给
     子进程，因此不能传 lambda 或闭包。
 
-    ``shapes`` 给出固定的目标长度，``None`` 表示补到批内最长。固定形状是为了让
-    ``torch.compile`` 不必为每个新长度重新编译；超出最大档的批次按最大档截断，
-    截断部分的损失同样不计入。
+    ``multiple`` 给出补齐的粒度：每批补到批内最长向上取整到该值的整数倍。
+    比起补齐到少数几个固定档，细粒度补齐让短批不必撑到远长于自身的长度；
+    实测阶段一从 1.28 倍浪费降到 1.04 倍，阶段二从 1.39 倍降到 1.12 倍。
+    ``multiple`` 为 0 表示补到批内最长。
     """
 
     def fn(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
-        return collate(batch, pad, shapes)
+        return collate(batch, pad, multiple)
 
     return fn
 
 
 def collate(
-    batch: list[dict[str, torch.Tensor]], pad: int, shapes: tuple[int, ...] | None = None
+    batch: list[dict[str, torch.Tensor]], pad: int, multiple: int = 128
 ) -> dict[str, torch.Tensor]:
     """把一批长短不一的样本补齐到统一宽度。
 
     补齐位置的 targets 设成 −100、掩码设 0，损失与梯度都不计入，因此补齐不改变结果。
-    ``shapes`` 为空时补到批内最长；给出时补到能容纳该批的最小固定档，超出最大档的部分
-    截断（截断处不改 targets，只是不再有对应的输入，等价于该样本被截短）。
+    ``multiple`` 为 0 时补到批内最长，否则向上取整到该值的整数倍。
+    同一批内补齐后的宽度足以容纳全部样本，因此不存在截断。
     """
     longest = max(len(item["input_ids"]) for item in batch)
-    if shapes:
-        width = next((size for size in shapes if size >= longest), shapes[-1])
-    else:
-        width = longest
+    width = longest if not multiple else (longest + multiple - 1) // multiple * multiple
     inputs = torch.full((len(batch), width), pad, dtype=torch.long)
     targets = torch.full((len(batch), width), -100, dtype=torch.long)
     masks = torch.zeros((len(batch), width), dtype=torch.float32)
     for row, item in enumerate(batch):
-        # 固定档小于样本长度时截断，尾部不参与训练
-        length = min(len(item["input_ids"]), width)
-        inputs[row, :length] = item["input_ids"][:length]
-        targets[row, :length] = item["targets"][:length]
-        masks[row, :length] = item["loss_mask"][:length]
+        length = len(item["input_ids"])
+        inputs[row, :length] = item["input_ids"]
+        targets[row, :length] = item["targets"]
+        masks[row, :length] = item["loss_mask"]
     out = {"input_ids": inputs, "targets": targets, "loss_mask": masks}
     if "rosa" in batch[0]:
         # ROSA 无匹配的位置是 −1，补齐位置同样取 −1，模型按无匹配屏蔽
         hints = torch.full((len(batch), width), -1, dtype=torch.long)
         for row, item in enumerate(batch):
-            length = min(len(item["rosa"]), width)
-            hints[row, :length] = item["rosa"][:length]
+            length = len(item["rosa"])
+            hints[row, :length] = item["rosa"]
         out["rosa"] = hints
     return out

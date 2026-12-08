@@ -17,10 +17,11 @@ rosa: true
 # 与阶段一相同：编译在这个规模上不可行，关闭后首次调用即可开始训练
 compile: false
 
-# 每块中位一千三百六十六 token，全部落在一轮补齐的两千档之内。
-# 三档合计二百九十二万块、三十七亿 token，按实测 29.5k tok/s 约三十五小时一轮。
+# 每块中位四百 token：三档合计二百九十二万块、十七亿六千万 token。
+# 按 token 预算出批与 128 取整补齐后，实测每轮约十七小时。
 epochs: 1
-batch_size: 16
+token_budget: 32768
+max_batch: 32
 lr: 0.0012
 weight_decay: 0.01
 warmup_ratio: 0.03

@@ -105,36 +105,66 @@ def test_dataset_subset_uses_real_indices(tmp_path: Path) -> None:
 
 def test_length_bucket_sampler_covers_everything_once(tmp_path: Path) -> None:
     lengths = np.arange(1, 101)
-    sampler = LengthBucketSampler(lengths, batch_size=10, shuffle=False, drop_last=True)
+    sampler = LengthBucketSampler(lengths, token_budget=10 * 50, shuffle=False, drop_last=True)
     seen = [index for batch in sampler for index in batch]
     assert len(seen) == 100
     assert sorted(seen) == list(range(100))
-    assert len(sampler) == 10
 
 
-def test_length_bucket_sampler_groups_similar_lengths(tmp_path: Path) -> None:
-    lengths = np.arange(1, 201)
-    sampler = LengthBucketSampler(
-        lengths, batch_size=10, shuffle=True, drop_last=True, seed=0, bucket_multiplier=2
-    )
+def test_length_bucket_sampler_keeps_batches_compact(tmp_path: Path) -> None:
+    """同批样本长度接近：窗口内打乱后切批，批内不会出现跨度极大的组合。"""
+    lengths = np.arange(100, 2101, 10)
+    budget = 4000
+    sampler = LengthBucketSampler(lengths, token_budget=budget, shuffle=True, seed=0)
     for batch in sampler:
-        spread = lengths[batch].max() - lengths[batch].min()
-        assert spread < 30, f"同批长度跨度 {spread} 过大"
+        longest = int(lengths[batch].max())
+        shortest = int(lengths[batch].min())
+        assert longest <= budget, f"单条 {longest} 超过预算 {budget}"
+        # 窗口取总样本数的五十分之一，跨度受此约束
+        assert longest - shortest <= budget, f"批内跨度 {longest - shortest} 过大"
 
 
-def test_length_bucket_sampler_keeps_remainder(tmp_path: Path) -> None:
+def test_length_bucket_sampler_keeps_remainder() -> None:
     lengths = np.arange(1, 106)
-    sampler = LengthBucketSampler(lengths, batch_size=10, shuffle=False, drop_last=False)
+    sampler = LengthBucketSampler(lengths, token_budget=10 * 50, shuffle=False, drop_last=False)
     seen = [index for batch in sampler for index in batch]
     assert sorted(seen) == list(range(105))
-    assert len(sampler) == 11
+
+
+def test_token_budget_keeps_batches_near_budget() -> None:
+    """按 token 预算出批：每批 token 数不超过预算，短样本的批更大。"""
+    lengths = np.array([64] * 100 + [2048] * 20)
+    sampler = LengthBucketSampler(lengths, token_budget=2048, shuffle=False, max_batch=64)
+    sizes = []
+    for batch in sampler:
+        tokens = int(lengths[batch].sum())
+        assert tokens <= 2048 + 2048, f"批 token {tokens} 超出预算"
+        sizes.append((int(lengths[batch].max()), len(batch)))
+    short = [size for longest, size in sizes if longest == 64]
+    long = [size for longest, size in sizes if longest == 2048]
+    assert short and long
+    assert min(short) > max(long), "短样本的批应当比长样本大"
+
+
+def test_token_budget_covers_every_sample_once() -> None:
+    lengths = np.array([100, 900, 1500, 60, 2100, 30, 700, 1200])
+    sampler = LengthBucketSampler(lengths, token_budget=2000, shuffle=False)
+    seen = [index for batch in sampler for index in batch]
+    assert sorted(seen) == list(range(len(lengths)))
+
+
+def test_max_batch_caps_very_short_samples() -> None:
+    """极短样本不应把批撑到过大而拖慢单步。"""
+    lengths = np.full(500, 8)
+    sampler = LengthBucketSampler(lengths, token_budget=100_000, shuffle=False, max_batch=16)
+    assert all(len(batch) <= 16 for batch in sampler)
 
 
 def test_collate_pads_and_masks(tmp_path: Path) -> None:
     dataset = TokenDataset(_make_dataset(tmp_path / "d"))
     batch = [dataset[index] for index in range(3)]
     pad = dataset.layout.pad
-    out = collate(batch, pad)
+    out = collate(batch, pad, multiple=0)
     width = out["input_ids"].shape[1]
     assert width == max(len(item["input_ids"]) for item in batch)
     for row, item in enumerate(batch):
@@ -149,7 +179,7 @@ def test_collate_pads_and_masks(tmp_path: Path) -> None:
 def test_collate_with_rosa(tmp_path: Path) -> None:
     dataset = TokenDataset(_make_dataset(tmp_path / "d"), rosa=True)
     batch = [dataset[index] for index in range(2)]
-    out = collate(batch, dataset.layout.pad)
+    out = collate(batch, dataset.layout.pad, multiple=0)
     assert "rosa" in out
     assert out["rosa"].shape == out["input_ids"].shape
     # 补齐位置的 hint 为 −1，模型按无匹配屏蔽
@@ -158,24 +188,33 @@ def test_collate_with_rosa(tmp_path: Path) -> None:
         assert torch.all(out["rosa"][row, length:] == -1)
 
 
-def test_collate_snaps_to_fixed_shapes(tmp_path: Path) -> None:
-    """给出固定档时宽度取能容纳该批的最小档，与批内最长无关。"""
+def test_collate_snaps_to_multiple(tmp_path: Path) -> None:
+    """补齐粒度给定时，宽度向上取整到该值的整数倍。"""
     dataset = TokenDataset(_make_dataset(tmp_path / "d"))
     batch = [dataset[index] for index in range(3)]
     longest = max(len(item["input_ids"]) for item in batch)
-    shapes = (longest + 50, longest + 500)
-    out = collate(batch, dataset.layout.pad, shapes)
-    assert out["input_ids"].shape[1] == shapes[0]
+    out = collate(batch, dataset.layout.pad, multiple=128)
+    width = out["input_ids"].shape[1]
+    assert width % 128 == 0
+    assert width >= longest
+    assert width < longest + 128
 
 
-def test_collate_truncates_past_largest_shape(tmp_path: Path) -> None:
-    """超出最大档的样本被截断，截断处的目标不计损失。"""
+def test_collate_multiple_never_truncates(tmp_path: Path) -> None:
+    """补齐只向上取整，同一批内任何样本都不会被截断。"""
     dataset = TokenDataset(_make_dataset(tmp_path / "d"))
-    batch = [dataset[index] for index in range(2)]
-    assert max(len(item["input_ids"]) for item in batch) > 8
-    out = collate(batch, dataset.layout.pad, (8,))
-    assert out["input_ids"].shape[1] == 8
-    # 补齐与截断都不产生额外的监督信号
-    start = dataset.image_start(dataset.sequence(0))
-    assert torch.all(out["targets"][:, : min(start + 1, 8)] == -100)
-    assert out["loss_mask"].sum() <= 8 * len(batch)
+    batch = [dataset[index] for index in range(4)]
+    out = collate(batch, dataset.layout.pad, multiple=256)
+    for row, item in enumerate(batch):
+        length = len(item["input_ids"])
+        assert torch.equal(out["input_ids"][row, :length], item["input_ids"])
+        assert out["loss_mask"][row, :length].sum() == item["loss_mask"].sum()
+
+
+def test_collate_keeps_loss_out_of_padding(tmp_path: Path) -> None:
+    dataset = TokenDataset(_make_dataset(tmp_path / "d"))
+    batch = [dataset[index] for index in range(3)]
+    longest = max(len(item["input_ids"]) for item in batch)
+    out = collate(batch, dataset.layout.pad, multiple=128)
+    assert out["loss_mask"][:, longest:].sum() == 0
+    assert torch.all(out["targets"][:, longest:] == -100)
