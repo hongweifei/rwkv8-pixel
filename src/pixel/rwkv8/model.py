@@ -184,9 +184,19 @@ class PixelLM(nn.Module):
                         continue
                     scores[active, token] = float("-inf")
             scores = scores / max(temperature, 1e-5)
+            # 训练早期可能出现 nan 分数，直接送进 softmax 会得到全 nan 的概率，
+            # 采样端随即崩溃。含 nan 的行整体置为均匀分布，让预览继续完成。
+            # 被掩码屏蔽的 token 是负无穷，属于正常值，不能当成坏值处理
+            bad_rows = torch.isnan(scores).any(dim=-1)
+            if bool(bad_rows.any()):
+                scores = torch.where(
+                    bad_rows.unsqueeze(-1), torch.zeros_like(scores), scores
+                )
             rows = min(sample_rows, scores.shape[-1])
             values, indices = torch.topk(scores, rows, dim=-1)
             probs = F.softmax(values, dim=-1)
+            probs = torch.where(torch.isnan(probs), torch.full_like(probs, 1.0 / rows), probs)
+            probs = probs / probs.sum(dim=-1, keepdim=True).clamp(min=1e-12)
             picked = torch.multinomial(probs.cpu(), num_samples=1, generator=generator).to(device)
             nxt = indices.gather(1, picked)
             for row, token in enumerate(nxt[:, 0].tolist()):

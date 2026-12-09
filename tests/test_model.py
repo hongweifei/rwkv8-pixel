@@ -251,6 +251,39 @@ def test_generate_batch_truncates_without_stop_token() -> None:
     assert layout.img_end not in sequences[0]
 
 
+def test_generate_batch_survives_nonfinite_logits() -> None:
+    """输出头给出非有限分数时，采样要能继续完成而不是崩溃。
+
+    训练早期偶发非有限值，预览阶段若直接把它们送进 softmax 会得到全 NaN 的概率，
+    采样端随即报「概率张量含 nan」并终止整个训练进程。
+    """
+    model = _model()
+    layout = _layout()
+    start, stop = layout.image_slice
+    mask = torch.zeros(layout.vocab_size, dtype=torch.bool)
+    mask[start:stop] = True
+    prefix = torch.tensor([[layout.bos, layout.sep, layout.img_start]])
+
+    original = model.out.forward
+
+    def broken(*args, **kwargs):
+        logits = original(*args, **kwargs)
+        return torch.full_like(logits, float("nan"))
+
+    model.out.forward = broken
+    sequences = model.generate_batch(
+        prefix,
+        n_tokens=6,
+        temperature=1.0,
+        allowed_tokens=mask,
+        stop_tokens={layout.img_end},
+        generator=torch.Generator().manual_seed(0),
+    )
+    assert len(sequences) == 1
+    for token in sequences[0]:
+        assert start <= token < stop
+
+
 @pytest.mark.parametrize("n_layer", [1, 2])
 def test_grad_checkpoint_matches_plain(n_layer: int) -> None:
     layout = _layout()

@@ -35,4 +35,4 @@ val_ratio: 0.02
 split_seed: 0
 
 # 与阶段一相同：长度码降权，避免细块退化为大块单色
-length_weight: 0.3
+length_weight: 1.0
