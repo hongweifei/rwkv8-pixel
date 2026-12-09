@@ -52,10 +52,16 @@ def build_prefix_stage_two(
 
 
 def image_mask(layout: TokenLayout, device: torch.device) -> torch.Tensor:
-    """图像段可选的 token：调色板下标、游程长度与行尾。"""
+    """图像段可选的 token：调色板下标、游程长度、行宽、行尾，以及收尾的 IMG_END。
+
+    IMG_END 必须放开：采样按停止符判断收尾，把它掩掉之后模型永远无法结束，
+    只能一直生成到 token 上限。实测会出现十六行的图生成九十六行、六十四行的
+    图生成一百六十八行，都是撞上限所致。
+    """
     start, stop = layout.image_slice
     mask = torch.zeros(layout.vocab_size, dtype=torch.bool, device=device)
     mask[start:stop] = True
+    mask[layout.img_end] = True
     return mask
 
 

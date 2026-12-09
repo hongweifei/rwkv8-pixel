@@ -36,6 +36,32 @@ def test_output_is_rgba() -> None:
     assert out.mode == "RGBA"
 
 
+def test_explicit_size_overrides_grid() -> None:
+    """给出 size 时按该尺寸一步缩到位，不再按长边对齐。"""
+    source = _gradient(576, 356)
+    out = pixelize(source, PixelizeOptions(size=(256, 192)))
+    assert out.size == (256, 192)
+
+
+def test_explicit_size_avoids_second_resample() -> None:
+    """一步缩放的保真度高于先按长边对齐再缩。
+
+    先按长边对齐时短边会算成 158，再缩到 192 就成了放大，插值出原图没有的像素。
+    """
+    source = _gradient(576, 356)
+    direct = pixelize(source, PixelizeOptions(size=(256, 192)))
+    two_step = pixelize(source, PixelizeOptions(grid=256)).resize(
+        (256, 192), Image.BOX
+    )
+
+    truth = np.asarray(source.convert("RGB").resize((256, 192), Image.BOX), dtype=np.float32)
+    direct_error = float(np.sqrt(((np.asarray(direct.convert("RGB"), dtype=np.float32) - truth) ** 2).mean()))
+    two_step_error = float(np.sqrt(((np.asarray(two_step.convert("RGB"), dtype=np.float32) - truth) ** 2).mean()))
+    assert direct_error <= two_step_error + 1e-6, (
+        f"一步缩放误差 {direct_error:.2f} 高于两步的 {two_step_error:.2f}"
+    )
+
+
 def test_solid_colour_is_preserved() -> None:
     """纯色图降采样后颜色不变，缩放与重采样不引入偏差。"""
     out = pixelize(Image.new("RGBA", (512, 512), (37, 149, 203, 255)), PixelizeOptions(grid=128))

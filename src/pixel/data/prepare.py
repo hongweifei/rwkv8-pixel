@@ -110,7 +110,7 @@ def _collect_colors(
                     small = pixelize(
                         image,
                         PixelizeOptions(
-                            grid=max(tier.height, tier.width), colors=spec.convert_colors
+                            size=(tier.width, tier.height), colors=spec.convert_colors
                         ),
                     )
                     array = np.asarray(small)
@@ -252,10 +252,13 @@ class _Encoder:
             for tier in tiers_for_size(*image.size, levels=spec.tier_levels):
                 source = image
                 if spec.is_illustration:
+                    # 直接给目标尺寸，一步缩到位。先按长边对齐再缩到档位会产生
+                    # 二次重采样，短边差几像素时还会被判成放大而插值出假细节
                     source = pixelize(
                         image,
                         PixelizeOptions(
-                            grid=max(tier.height, tier.width), colors=spec.convert_colors
+                            size=(tier.width, tier.height),
+                            colors=spec.convert_colors,
                         ),
                     )
                 fine = cls._codes(source, mapper, tier.width, tier.height)
@@ -284,6 +287,9 @@ class _Encoder:
 
         取众数而不是均值：码是调色板下标，下标做平均没有意义。源尺寸是目标尺寸的
         整数倍时按块统计；否则用最近邻取点，避免块边界不对齐产生的伪影。
+
+        众数出现平局时优先取不透明码：透明码 0 是最小下标，``argmax`` 在平局时会
+        取下标的第一个，于是透明码会在一半的块里无端胜出，把画面挖出细碎的洞。
         """
         source_height, source_width = codes.shape
         if source_height % height or source_width % width:
@@ -297,24 +303,29 @@ class _Encoder:
             .transpose(0, 2, 1, 3)
             .reshape(height, width, fy * fx)
         )
-        # 码的取值范围是调色板容量加透明位，用计数矩阵一次性取众数
+        # 码的取值范围是调色板容量加透明位，用计数矩阵一次性取众数。
+        # 计数用 float32 以便给透明码的计数减半：平局时 argmax 取下标最小的那个，
+        # 而透明码 0 正是最小下标，会让画面被挖出细碎的洞
         limit = int(codes.max()) + 1
-        counts = np.zeros((height, width, limit), dtype=np.int32)
+        counts = np.zeros((height, width, limit), dtype=np.float32)
         for row in range(height):
             for col in range(width):
                 counts[row, col] = np.bincount(blocks[row, col], minlength=limit)
+        counts[..., 0] -= 0.5
         return counts.argmax(axis=2).astype(codes.dtype)
 
     @staticmethod
     def _codes(image: Image.Image, mapper: PaletteMapper, width: int, height: int) -> np.ndarray:
         """把图像解成 ``height × width`` 的调色板下标图，0 表示透明。
 
-        缩放方向决定重采样方式：缩小用面积平均，放大用双线性。
+        一律用面积平均缩放。``pixelize`` 按长边对齐、短边按比例取整，与档位尺寸
+        常差几个像素（如 181×256 对目标 192×256）；若把这点差距当成放大而用双线性，
+        就会凭空插值出不存在的像素，模型学到的便是假细节。实测过半的档位实例
+        落在这种「差几像素」的情形里。
         """
         rgba = image.convert("RGBA")
         if rgba.size != (width, height):
-            shrinking = rgba.size[0] >= width and rgba.size[1] >= height
-            rgba = rgba.resize((width, height), Image.BOX if shrinking else Image.LANCZOS)
+            rgba = rgba.resize((width, height), Image.BOX)
         pixels = np.asarray(rgba)
         opaque = pixels[..., 3] > 0
         codes = np.zeros(pixels.shape[:2], dtype=np.int64)

@@ -22,6 +22,9 @@ class PixelizeOptions:
 
     # 输出的像素网格边长，长边对齐到该值，短边按比例
     grid: int = 256
+    # 直接指定输出的宽高，优先于 ``grid``。档位的尺寸是精确的，用这个字段
+    # 一步到位，避免先按长边对齐、再缩到目标所产生的二次重采样
+    size: tuple[int, int] | None = None
     # 锐化强度。实测反锐化的过冲会拉低保真度，默认关闭
     sharpen: float = 0.0
     # 锐化半径，单位为网格像素
@@ -84,7 +87,7 @@ def pixelize(image: Image.Image, options: PixelizeOptions) -> Image.Image:
     if width == 0 or height == 0:
         raise ValueError("输入图的尺寸为 0")
 
-    target = _target_size(width, height, options.grid)
+    target = options.size or _target_size(width, height, options.grid)
     # 面积平均只在缩小时正确；放大时它会退化为最近邻，这里按方向选择
     shrinking = target[0] <= width and target[1] <= height
     resample = Image.BOX if shrinking else Image.LANCZOS

@@ -153,8 +153,12 @@ def train(
         model.parameters(), lr=config["lr"], betas=(0.9, 0.95), weight_decay=config["weight_decay"]
     )
     accumulate = max(1, int(config.get("accumulate", 1)))
-    # 调度器按参数更新的次数计：梯度累积若干小批才算一次更新
-    total_steps = config["epochs"] * max(1, len(loader) // accumulate)
+    # 调度器按参数更新的次数计：梯度累积若干小批才算一次更新。
+    # 每个轮次末尾可能留下不足一次累积的批次，跨轮次累计后实际更新次数会略多于
+    # epochs × len(loader) // accumulate，因此向上取整再留出余量，
+    # 否则最后一个轮次会因「尝试步进超过总步数」而中断
+    updates_per_epoch = -(-len(loader) // accumulate)
+    total_steps = config["epochs"] * (updates_per_epoch + 1)
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
         optimizer,
         max_lr=config["lr"],
@@ -252,7 +256,10 @@ def train(
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
-                scheduler.step()
+                # 调度器走完预定步数后保持最后一档学习率，不再步进：
+                # 批次数的估算与实际可能差一步，不该因此中断整个训练
+                if scheduler.last_epoch < scheduler.total_steps:
+                    scheduler.step()
                 pending = 0
 
             total_loss += loss.item()

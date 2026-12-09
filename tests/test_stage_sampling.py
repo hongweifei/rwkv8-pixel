@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from pixel.sample import build_prefix, build_prefix_stage_two, sequence_to_grid
+from pixel.sample import build_prefix, build_prefix_stage_two, image_mask, sequence_to_grid
 from pixel.tiers import TIERS, tier_for_size
 from pixel.tokens import TokenLayout
 from pixel.twostage import (
@@ -24,6 +24,26 @@ from pixel.twostage import (
 
 def _layout() -> TokenLayout:
     return TokenLayout(n_color=32, n_tag=8, max_run=64, n_grid=len(TIERS))
+
+
+def test_image_mask_allows_stop_token() -> None:
+    """收尾标记必须可选：掩掉之后模型永远无法结束，只能生成到 token 上限。"""
+    import torch
+
+    layout = _layout()
+    mask = image_mask(layout, torch.device("cpu"))
+    assert bool(mask[layout.img_end]), "IMG_END 被掩掉会让生成永不停止"
+    # 颜色、长度、宽度、行尾都在可选范围内
+    assert bool(mask[0])
+    assert bool(mask[layout.n_color])
+    assert bool(mask[layout.width_id(16)])
+    assert bool(mask[layout.row_end])
+    # 其余结构标记与条件标记仍不可选
+    assert not bool(mask[layout.bos])
+    assert not bool(mask[layout.sep])
+    assert not bool(mask[layout.eos])
+    assert not bool(mask[layout.grid_id(0)])
+    assert not bool(mask[layout.tag_id(0)])
 
 
 def _grid(height: int, width: int, seed: int = 0) -> np.ndarray:
