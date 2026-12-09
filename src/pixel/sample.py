@@ -95,6 +95,7 @@ def sequence_to_grid(
     区间里，不裁剪会把它们当成颜色；阶段二的粗图段同理。
 
     生成可能中途停止，缺的行保持 0 号色（透明）。``width`` 省略时按正方形处理。
+    每行用它自己声明的宽度；某行没有声明时取 ``width``。
     """
     if width is None:
         width = height
@@ -105,7 +106,7 @@ def sequence_to_grid(
     if layout.img_end in values:
         values = values[: values.index(layout.img_end)]
     values = [token for token in values if token <= layout.row_end]
-    rows = parse_rows(values, layout.n_color, layout.max_run)[:height]
+    rows = parse_rows(values, layout.n_color, layout.max_run, layout.width_start)[:height]
     out = decode_rows(rows, width)
     if out.shape[0] < height:
         out = np.pad(out, ((0, height - out.shape[0]), (0, 0)), mode="constant")

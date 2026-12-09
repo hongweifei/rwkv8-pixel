@@ -76,7 +76,9 @@ def test_encode_grid_roundtrip() -> None:
     grid = _grid(16, seed=3)
     sequence = encode_grid(layout, grid)
     assert sequence.count(layout.row_end) == 16
-    rows = parse_rows(sequence, layout.n_color, layout.max_run)
+    # 每行以宽度标记开头
+    assert sequence[0] == layout.width_id(16)
+    rows = parse_rows(sequence, layout.n_color, layout.max_run, layout.width_start)
     np.testing.assert_array_equal(decode_rows(rows, 16), grid)
 
 
@@ -138,5 +140,5 @@ def test_stage_two_target_can_be_decoded() -> None:
     start = sequence.index(layout.coarse_end) + 1
     stop = sequence.index(layout.img_end)
     values = [token for token in sequence[start:stop] if token <= layout.row_end]
-    rows = parse_rows(values, layout.n_color, layout.max_run)
+    rows = parse_rows(values, layout.n_color, layout.max_run, layout.width_start)
     np.testing.assert_array_equal(decode_rows(rows, 16), fine)

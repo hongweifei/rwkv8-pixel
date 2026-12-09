@@ -23,12 +23,38 @@ def test_special_tokens_are_distinct_and_ordered() -> None:
     ]
     assert len(set(ids)) == len(ids)
     assert ids == sorted(ids)
-    # 条件标记依次排在粗图标记之后：档位，然后是词
     assert layout.coarse_start == layout.img_end + 1
     assert layout.coarse_end == layout.coarse_start + 1
     assert layout.grid_start == layout.coarse_end + 1
     assert layout.tag_start == layout.grid_start + layout.n_grid
     assert layout.vocab_size == layout.tag_start + 100
+
+
+def test_image_segments_are_contiguous() -> None:
+    """颜色、长度、行宽与行尾四段连成一片，结构标记全在其后。"""
+    layout = TokenLayout(n_color=1024, n_tag=8, max_run=64)
+    assert layout.width_start == layout.n_color + layout.max_run
+    assert layout.row_end == layout.width_start + layout.max_run
+    assert layout.bos == layout.row_end + 1
+
+
+def test_width_tokens_are_distinct_from_lengths() -> None:
+    """宽度与长度取值相同但分属两段，混用会让解析产生歧义。"""
+    layout = TokenLayout(n_color=1024, n_tag=8, max_run=64)
+    width_ids = {layout.width_id(size) for size in range(1, 65)}
+    length_ids = {layout.n_color + size - 1 for size in range(1, 65)}
+    assert not width_ids & length_ids
+    assert max(width_ids) < layout.grid_start
+
+
+def test_width_id_bounds() -> None:
+    layout = TokenLayout(n_color=16, n_tag=8, max_run=64)
+    assert layout.width_id(1) == layout.width_start
+    assert layout.width_id(64) == layout.width_start + 63
+    with pytest.raises(ValueError, match="行宽"):
+        layout.width_id(0)
+    with pytest.raises(ValueError, match="行宽"):
+        layout.width_id(65)
 
 
 def test_condition_tokens_are_distinct() -> None:
@@ -43,13 +69,29 @@ def test_condition_tokens_are_distinct() -> None:
     assert all(token < start or token >= stop for token in everything)
 
 
-def test_image_slice_covers_colors_lengths_and_row_end() -> None:
+def test_image_slice_covers_colours_lengths_row_end_and_widths() -> None:
     layout = TokenLayout(n_color=1024, n_tag=10, max_run=64)
     start, stop = layout.image_slice
     assert start == 0
-    # 颜色 1024 个、长度 64 个、行尾 1 个，全部落在区间内且不含 BOS
-    assert stop == 1024 + 64 + 1
-    assert layout.bos >= stop
+    # 颜色、长度、行宽与行尾都要落在区间内
+    assert stop == layout.row_end + 1
+    assert layout.row_end < stop
+    assert layout.width_id(1) >= start
+    assert layout.width_id(64) < stop
+    # 结构标记一律在区间之外
+    specials = (
+        layout.bos,
+        layout.sep,
+        layout.eos,
+        layout.pad,
+        layout.img_start,
+        layout.img_end,
+        layout.coarse_start,
+        layout.coarse_end,
+        layout.grid_id(0),
+        layout.tag_id(0),
+    )
+    assert all(token < start or token >= stop for token in specials)
 
 
 def test_tag_id_bounds() -> None:
@@ -63,13 +105,14 @@ def test_tag_id_bounds() -> None:
 
 
 def test_layout_roundtrip_of_encoded_sequence() -> None:
-    """一条最小序列：BOS、一个词、SEP、IMG_START、一行的两个游程、IMG_END、EOS。"""
-    layout = TokenLayout(n_color=8, n_tag=4, max_run=4)
+    """一条最小序列：BOS、一个词、SEP、IMG_START、宽度、一行的两个游程、IMG_END、EOS。"""
+    layout = TokenLayout(n_color=8, n_tag=4, max_run=8)
     sequence = [
         layout.bos,
         layout.tag_id(2),
         layout.sep,
         layout.img_start,
+        layout.width_id(4),
         3,
         layout.n_color + 0,
         0,
@@ -78,8 +121,11 @@ def test_layout_roundtrip_of_encoded_sequence() -> None:
         layout.img_end,
         layout.eos,
     ]
-    values = [token for token in sequence if token <= layout.row_end]
-    values = [token for token in values if token not in (layout.bos, layout.sep, layout.img_start, layout.row_end)]
+    start = sequence.index(layout.img_start) + 1
+    stop = sequence.index(layout.row_end)
+    body = sequence[start:stop]
+    assert body[0] == layout.width_id(4)
+    values = body[1:]
     colors = np.asarray(values[0::2])
     lengths = np.asarray(values[1::2]) - layout.n_color + 1
     assert colors.tolist() == [3, 0]

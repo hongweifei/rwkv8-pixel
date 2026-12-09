@@ -104,13 +104,15 @@ def test_sequence_to_grid_uses_fine_block_of_stage_two(tmp_path) -> None:
     """阶段二的序列含两个图像段，解码必须取细块那一段。"""
     layout = _layout()
     tier = tier_for_size(576, 432)
-    fine = _grid(tier.height, tier.width, seed=6)
+    # 阶段二的目标是一个细块，边长取档位的块边长
+    block = tier.block
+    fine = _grid(block, block, seed=6)
     coarse = _grid(tier.coarse_height, tier.coarse_width, seed=7)
     sample = StageTwoSample(coarse=coarse, fine=fine, origin=(0, 0))
     sequence = stage_two_sequence(layout, tier.index, [1], sample, max_tags=4)
-    codes, rows = sequence_to_grid(sequence, layout, fine.shape[0], fine.shape[1])
+    codes, rows = sequence_to_grid(sequence, layout, block, block)
     np.testing.assert_array_equal(codes, fine)
-    assert rows == fine.shape[0]
+    assert rows == block
 
 
 def test_sequence_to_grid_pads_incomplete_output() -> None:

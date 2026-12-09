@@ -74,9 +74,9 @@ def assemble(fine_height: int, fine_width: int, samples: list[StageTwoSample]) -
 
 
 def encode_grid(layout: TokenLayout, grid: np.ndarray) -> list[int]:
-    """把一张网格图编码成游程 token，每行以 ROW_END 收尾。"""
+    """把一张网格图编码成游程 token，每行以宽度标记开头、ROW_END 收尾。"""
     sequence: list[int] = []
-    for runs in encode_image(grid, layout.n_color, MAX_RUN):
+    for runs in encode_image(grid, layout.n_color, MAX_RUN, layout.width_start):
         sequence.extend(runs)
         sequence.append(layout.row_end)
     return sequence

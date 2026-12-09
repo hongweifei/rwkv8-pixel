@@ -151,9 +151,13 @@ def run_reconstruct(
 
         start = int(np.flatnonzero(sequence == layout.img_start)[-1])
         stop = int(np.flatnonzero(sequence == layout.img_end)[-1])
-        stream = [token for token in sequence[start + 1 : stop] if token <= layout.row_end]
+        stream = [
+            token
+            for token in sequence[start + 1 : stop]
+            if token < layout.width_start + layout.max_run
+        ]
         reencoded: list[int] = []
-        for line in encode_image(codes, layout.n_color, layout.max_run):
+        for line in encode_image(codes, layout.n_color, layout.max_run, layout.width_start):
             reencoded.extend(line)
             reencoded.append(layout.row_end)
         same = reencoded == stream
