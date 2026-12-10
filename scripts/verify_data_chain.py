@@ -1,10 +1,12 @@
-"""验证从原图到 token 的完整链路：像素化、调色板映射、编码、解码。
+"""复核编排产物：从原图重算像素化结果，与已保存的 token 逐像素比对。
 
-若这一步不一致，训练学到的就不是「描述对应哪张图」，而是某个中间产物的偏差。
+覆盖两处最容易出偏差的地方：颜色段与长度段的边界、粗网格取众数时的平局。
+任何一处错位都会让模型学到偏移一个像素的图像，而且不会从损失上暴露出来。
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -15,103 +17,93 @@ from PIL import Image
 sys.path.insert(0, "src")
 
 from pixel.convert import PixelizeOptions, pixelize  # noqa: E402
+from pixel.data.dataset import build_layout  # noqa: E402
+from pixel.data.prepare import _Encoder  # noqa: E402
 from pixel.palette import PaletteMapper  # noqa: E402
 from pixel.runs import decode_rows, parse_rows  # noqa: E402
 from pixel.tiers import tiers_for_size  # noqa: E402
-from pixel.tokens import TokenLayout  # noqa: E402
-
-DATA = Path("data/two-stage")
-IMAGES = Path("data/illustration")
+from pixel.twostage import split_blocks  # noqa: E402
 
 
-def build_codes(image: Image.Image, tier, mapper: PaletteMapper) -> np.ndarray:
-    """按 prepare 的做法重新算出细网格与粗网格的调色板下标。"""
-    small = pixelize(image, PixelizeOptions(grid=max(tier.height, tier.width), colors=0))
-    target = (tier.width, tier.height)
-    if small.size != target:
-        shrinking = small.size[0] >= target[0] and small.size[1] >= target[1]
-        small = small.resize(target, Image.BOX if shrinking else Image.LANCZOS)
-    array = np.asarray(small)
-    opaque = array[..., 3] > 0
-    fine = np.zeros(array.shape[:2], dtype=np.int64)
-    if opaque.any():
-        fine[opaque] = mapper(array[opaque][:, :3].reshape(-1, 3)).reshape(-1) + 1
-    return fine
-
-
-def downsample(codes: np.ndarray, height: int, width: int) -> np.ndarray:
-    """与 prepare 里的众数下采样一致。"""
-    source_height, source_width = codes.shape
-    if source_height % height or source_width % width:
-        rows = (np.arange(height) * source_height // height).clip(0, source_height - 1)
-        cols = (np.arange(width) * source_width // width).clip(0, source_width - 1)
-        return codes[np.ix_(rows, cols)]
-    fy, fx = source_height // height, source_width // width
-    blocks = (
-        codes.reshape(height, fy, width, fx).transpose(0, 2, 1, 3).reshape(height, width, fy * fx)
+def decode_stage(tokens, offsets, index: int, layout, width: int) -> np.ndarray:
+    """取第 ``index`` 条样本的图像段并解成下标图。"""
+    sequence = tokens[offsets[index] : offsets[index + 1]]
+    start = int(np.flatnonzero(sequence == layout.img_start)[-1]) + 1
+    stop = int(np.flatnonzero(sequence == layout.img_end)[-1])
+    parsed = parse_rows(
+        sequence[start:stop].tolist(), layout.n_color, layout.max_run, layout.width_start
     )
-    limit = int(codes.max()) + 1
-    counts = np.zeros((height, width, limit), dtype=np.int32)
-    for row in range(height):
-        for col in range(width):
-            counts[row, col] = np.bincount(blocks[row, col], minlength=limit)
-    return counts.argmax(axis=2).astype(codes.dtype)
+    return decode_rows(parsed, width)
 
 
 def main() -> None:
-    meta = json.loads((DATA / "meta.json").read_text())
-    layout = TokenLayout(
-        n_color=meta["n_color"],
-        n_tag=meta["vocab_size"],
-        max_run=meta["max_run"],
-        n_grid=len(meta["tiers"]),
-    )
-    palette = np.load(DATA / "palette.npy")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", type=Path, default=Path("data/two-stage"))
+    parser.add_argument("--images", type=Path, default=Path("data/illustration"))
+    parser.add_argument("--count", type=int, default=24)
+    args = parser.parse_args()
+
+    meta = json.loads((args.data / "meta.json").read_text(encoding="utf-8"))
+    layout = build_layout(meta)
+    palette = np.load(args.data / "palette.npy")
+    if len(palette) >= layout.n_color:
+        raise SystemExit(f"颜色段容量 {layout.n_color} 容不下 {len(palette)} 个颜色")
     mapper = PaletteMapper(palette, meta["n_exact"], meta["uniform_bits"])
-    tokens = np.load(DATA / "stage1" / "tokens.npy")
-    offsets = np.load(DATA / "stage1" / "offsets.npy")
 
     entries: list[dict] = []
-    with (IMAGES / "tags.jsonl").open() as handle:
+    with (args.images / "tags.jsonl").open(encoding="utf-8") as handle:
         for line in handle:
             if line.strip():
                 entries.append(json.loads(line))
 
-    index = 0
+    # 两个阶段的 token 文件都在几百兆以上，只读一次并常驻
+    tokens_one = np.load(args.data / "stage1" / "tokens.npy", mmap_mode="r")
+    offsets_one = np.load(args.data / "stage1" / "offsets.npy")
+    tokens_two = np.load(args.data / "stage2" / "tokens.npy", mmap_mode="r")
+    offsets_two = np.load(args.data / "stage2" / "offsets.npy")
+
+    stage_one = 0
+    stage_two = 0
     checked = 0
-    bad_fine = 0
-    bad_coarse = 0
+    # 阶段一每条记录一个样本，阶段二每个块一个样本，两者的下标各自累加
+    stage_two_index = 0
     for entry in entries:
-        with Image.open(IMAGES / "images" / f"{entry['post_id']}.jpg") as handle:
+        with Image.open(args.images / "images" / f"{entry['post_id']}.jpg") as handle:
             original = handle.convert("RGBA")
         for tier in tiers_for_size(*original.size):
-            if index >= len(offsets) - 1 or checked >= 24:
+            if checked >= args.count:
                 break
-            sequence = tokens[offsets[index] : offsets[index + 1]]
-            index += 1
+            small = pixelize(original, PixelizeOptions(size=(tier.width, tier.height)))
+            fine = _Encoder._codes(small, mapper, tier.width, tier.height)
+            expect_coarse = _Encoder._downsample(fine, tier.coarse_height, tier.coarse_width)
 
-            start = int(np.flatnonzero(sequence == layout.img_start)[-1]) + 1
-            stop = int(np.flatnonzero(sequence == layout.img_end)[-1])
-            parsed = parse_rows(
-                sequence[start:stop].tolist(), layout.n_color, layout.max_run, layout.width_start
+            got_coarse = decode_stage(
+                tokens_one, offsets_one, checked, layout, tier.coarse_width
             )
-            got_coarse = decode_rows(parsed, tier.coarse_width)
+            if not np.array_equal(got_coarse, expect_coarse):
+                stage_one += 1
+                print(
+                    f"  阶段一不符 {entry['post_id']} 档位 {tier.index}: "
+                    f"{int((got_coarse != expect_coarse).sum())} 个像素"
+                )
 
-            fine = build_codes(original, tier, mapper)
-            expect_coarse = downsample(fine, tier.coarse_height, tier.coarse_width)
-
-            if got_coarse.shape != expect_coarse.shape:
-                bad_coarse += 1
-                print(f"  形状不符 {entry['post_id']} 档位 {tier.index}: {got_coarse.shape} vs {expect_coarse.shape}")
-            elif not np.array_equal(got_coarse, expect_coarse):
-                bad_coarse += 1
-                differ = int((got_coarse != expect_coarse).sum())
-                print(f"  粗网格不符 {entry['post_id']} 档位 {tier.index}: {differ} 个像素不同")
+            blocks = split_blocks(fine, expect_coarse, tier.ratio, tier.block)
+            for offset, sample in enumerate(blocks):
+                got_block = decode_stage(
+                    tokens_two, offsets_two, stage_two_index + offset, layout, sample.fine.shape[1]
+                )
+                if not np.array_equal(got_block, sample.fine):
+                    stage_two += 1
+                    print(
+                        f"  阶段二不符 {entry['post_id']} 档位 {tier.index} 块 {offset}: "
+                        f"{int((got_block != sample.fine).sum())} 个像素"
+                    )
+            stage_two_index += len(blocks)
             checked += 1
-        if checked >= 24:
+        if checked >= args.count:
             break
 
-    print(f"检查 {checked} 条，粗网格不符 {bad_coarse} 条，细网格生成失败 {bad_fine} 条")
+    print(f"复核 {checked} 条：阶段一不符 {stage_one}，阶段二不符 {stage_two}")
 
 
 if __name__ == "__main__":

@@ -16,9 +16,9 @@ from PIL import Image
 sys.path.insert(0, "src")
 
 from pixel.convert import PixelizeOptions, pixelize  # noqa: E402
+from pixel.data.dataset import build_layout  # noqa: E402
 from pixel.palette import PaletteMapper  # noqa: E402
 from pixel.tiers import tier_for_size  # noqa: E402
-from pixel.tokens import TokenLayout  # noqa: E402
 from pixel.twostage import encode_grid, split_blocks  # noqa: E402
 
 DATASET = Path("data/illustration")
@@ -29,7 +29,7 @@ def main() -> None:
     meta = json.loads((Path("data/two-stage") / "meta.json").read_text())
     palette = np.load("data/two-stage/palette.npy")
     mapper = PaletteMapper(palette, meta["n_exact"], meta["uniform_bits"])
-    layout = TokenLayout(n_color=len(palette), n_tag=meta["vocab_size"], n_grid=15)
+    layout = build_layout(meta)
 
     rows: list[dict] = []
     with (DATASET / "tags.jsonl").open() as handle:

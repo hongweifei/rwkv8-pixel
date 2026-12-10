@@ -499,7 +499,8 @@ def prepare(
         raise RuntimeError("没有编码出任何样本")
 
     stats = {
-        "n_color": len(palette),
+        "n_color": layout.n_color,
+        "palette_size": len(palette),
         "n_exact": n_exact,
         "uniform_bits": bits,
         "vocab_size": len(vocab),

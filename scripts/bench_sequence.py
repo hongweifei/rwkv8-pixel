@@ -13,18 +13,13 @@ from pathlib import Path
 
 import torch
 
+from pixel.data.dataset import build_layout as layout_from_meta
 from pixel.rwkv8 import ModelConfig, PixelLM
 from pixel.tokens import TokenLayout
 
 
 def build_layout(meta_path: Path) -> TokenLayout:
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    return TokenLayout(
-        n_color=meta["n_color"],
-        n_tag=meta["vocab_size"],
-        max_run=meta["max_run"],
-        n_grid=len(meta.get("grids") or [16, 32, 64]),
-    )
+    return layout_from_meta(json.loads(meta_path.read_text(encoding="utf-8")))
 
 
 def _train_step(model, optimizer, idx, tgt, mask) -> None:

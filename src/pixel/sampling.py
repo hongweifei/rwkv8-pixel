@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from .data.dataset import build_layout
 from .data.prepare import tokenize
 from .device import describe_device, resolve_device
 from .rwkv8 import ModelConfig, PixelLM
@@ -21,16 +22,13 @@ from .tokens import TokenLayout
 from .visual import grid_image
 
 
-def load_model(checkpoint: Path, device: torch.device) -> tuple[PixelLM, TokenLayout, dict]:
-    """从检查点恢复模型与布局。"""
+def load_model(
+    checkpoint: Path, device: torch.device
+) -> tuple[PixelLM, TokenLayout, dict, list[int]]:
+    """从检查点恢复模型、布局、数据元信息与验证集划分。"""
     state = torch.load(checkpoint, map_location="cpu", weights_only=False)
     arch, meta = state["arch"], state["meta"]
-    layout = TokenLayout(
-        n_color=meta["n_color"],
-        n_tag=meta["vocab_size"],
-        max_run=meta["max_run"],
-        n_grid=len(meta["tiers"]),
-    )
+    layout = build_layout(meta)
     model = PixelLM(
         ModelConfig(
             layout=layout,
@@ -48,7 +46,10 @@ def load_model(checkpoint: Path, device: torch.device) -> tuple[PixelLM, TokenLa
     )
     model.load_state_dict(state["model"])
     model.to(device).eval()
-    return model, layout, meta
+    val_indices = state.get("val_indices")
+    if not val_indices:
+        raise SystemExit(f"{checkpoint} 里没有验证集划分，无法只取未见过的样本")
+    return model, layout, meta, val_indices
 
 
 def encode_prompt(prompt: str, vocab: list[str], max_tags: int) -> list[int]:
@@ -91,7 +92,7 @@ def run_sample(
         raise SystemExit("按描述生成目前只覆盖阶段一；阶段二需要粗图条件")
     device = resolve_device(config.get("device", "auto"))
     data_root = Path(config["data"])
-    model, layout, meta = load_model(checkpoint, device)
+    model, layout, meta, _ = load_model(checkpoint, device)
     vocab = json.loads((data_root / "vocab.json").read_text(encoding="utf-8"))
     palette = np.load(data_root / "palette.npy")
 
