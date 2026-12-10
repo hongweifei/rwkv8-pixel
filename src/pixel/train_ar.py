@@ -179,6 +179,9 @@ def train(
         else:
             optimizer.load_state_dict(state["optimizer"])
             scheduler.load_state_dict(state["scheduler"])
+            # 恢复进度后以本次运行算出的总步数为准：轮次或累积设置变化后，
+            # 断点里的旧总步数会让调度器与实际的更新次数脱节
+            scheduler.total_steps = total_steps
             start_epoch = state["epoch"] + 1
         del state
 
