@@ -18,7 +18,7 @@ sys.path.insert(0, "src")
 
 from pixel.convert import PixelizeOptions, pixelize  # noqa: E402
 from pixel.data.dataset import build_layout  # noqa: E402
-from pixel.data.prepare import _Encoder  # noqa: E402
+from pixel.data.prepare import _Encoder, _spread  # noqa: E402
 from pixel.palette import PaletteMapper  # noqa: E402
 from pixel.runs import decode_rows, parse_rows  # noqa: E402
 from pixel.tiers import tiers_for_size  # noqa: E402
@@ -87,7 +87,10 @@ def main() -> None:
                     f"{int((got_coarse != expect_coarse).sum())} 个像素"
                 )
 
-            blocks = split_blocks(fine, expect_coarse, tier.ratio, tier.block)
+            blocks = _spread(
+                split_blocks(fine, expect_coarse, tier.ratio, tier.block),
+                meta.get("stage_two_blocks"),
+            )
             for offset, sample in enumerate(blocks):
                 got_block = decode_stage(
                     tokens_two, offsets_two, stage_two_index + offset, layout, sample.fine.shape[1]

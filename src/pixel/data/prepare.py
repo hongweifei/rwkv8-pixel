@@ -46,6 +46,10 @@ MAX_TAGS = 32
 # 调色板精确段容量。实测插画像素化后 4000 张就有 869 万种精确颜色，
 # 容量从 4096 提到 16384 时平均最近邻距离从 6.66 降到 4.51
 N_EXACT = 16384
+# 每个子进程一次处理多少张图像。每处理完一块就落盘并释放序列，
+# 单进程的内存占用因此与分片大小无关。取值偏大是因为清单类数据源
+# 每次都从文件开头按行跳过，块太小会让重复扫描成为主要开销
+CHUNK = 1500
 
 _TOKEN = re.compile(r"[a-z0-9]+")
 
@@ -248,14 +252,13 @@ class _Encoder:
         cls.word_index = {word: index for index, word in enumerate(vocab)}
 
     @classmethod
-    def encode_shard(
-        cls, root: str, path: str, limit: int | None, skip: int, spec: SourceSpec
-    ) -> tuple[list[np.ndarray], list[np.ndarray], int]:
-        """编码一个分片的一段，返回 (阶段一序列列表, 阶段二序列列表, 张数)。"""
-        if cls.mapper is None or cls.layout is None or cls.word_index is None:
+    def encode_rows(
+        cls, rows: list[dict], spec: SourceSpec
+    ) -> tuple[list[np.ndarray], list[np.ndarray]]:
+        """把一批已解码的图像行编码成两阶段的序列，返回 (阶段一, 阶段二)。"""
+        if cls.layout is None or cls.word_index is None or cls.mapper is None:
             raise RuntimeError("编码器尚未初始化")
         mapper, layout, word_index = cls.mapper, cls.layout, cls.word_index
-        rows = _rows(Path(root), Path(path), spec, limit, skip)
 
         stage_one: list[np.ndarray] = []
         stage_two: list[np.ndarray] = []
@@ -298,7 +301,7 @@ class _Encoder:
                         )
                     )
 
-        return stage_one, stage_two, len(stage_one)
+        return stage_one, stage_two
 
     @staticmethod
     def _downsample(codes: np.ndarray, height: int, width: int) -> np.ndarray:
@@ -307,8 +310,8 @@ class _Encoder:
         取众数而不是均值：码是调色板下标，下标做平均没有意义。源尺寸是目标尺寸的
         整数倍时按块统计；否则用最近邻取点，避免块边界不对齐产生的伪影。
 
-        众数出现平局时优先取不透明码：透明码 0 是最小下标，``argmax`` 在平局时会
-        取下标的第一个，于是透明码会在一半的块里无端胜出，把画面挖出细碎的洞。
+        众数出现平局时优先取不透明码：透明码 0 是最小下标，平局若取最小下标会让
+        透明码胜出，画面被挖出细碎的洞。
         """
         source_height, source_width = codes.shape
         if source_height % height or source_width % width:
@@ -322,16 +325,14 @@ class _Encoder:
             .transpose(0, 2, 1, 3)
             .reshape(height, width, fy * fx)
         )
-        # 码的取值范围是调色板容量加透明位，用计数矩阵一次性取众数。
-        # 计数用 float32 以便给透明码的计数减半：平局时 argmax 取下标最小的那个，
-        # 而透明码 0 正是最小下标，会让画面被挖出细碎的洞
-        limit = int(codes.max()) + 1
-        counts = np.zeros((height, width, limit), dtype=np.float32)
-        for row in range(height):
-            for col in range(width):
-                counts[row, col] = np.bincount(blocks[row, col], minlength=limit)
-        counts[..., 0] -= 0.5
-        return counts.argmax(axis=2).astype(codes.dtype)
+        # 每个单元的候选值先升序排出，再两两比较得到各自的出现次数。排序让
+        # argmax 在次数相同时自然取到较小的码；把非透明码的分数抬高一档，
+        # 平局时不透明码胜出
+        ordered = np.sort(blocks, axis=-1)
+        counts = (ordered[..., :, None] == ordered[..., None, :]).sum(axis=-1)
+        score = counts.astype(np.int64) * 2 + (ordered != 0)
+        winner = score.argmax(axis=-1)
+        return np.take_along_axis(ordered, winner[..., None], axis=-1)[..., 0].astype(codes.dtype)
 
     @staticmethod
     def _codes(image: Image.Image, mapper: PaletteMapper, width: int, height: int) -> np.ndarray:
@@ -353,9 +354,30 @@ class _Encoder:
 
 
 def _encode_worker(args: tuple):
-    root, path, limit, skip, palette, n_exact, bits, vocab, layout, spec = args
+    (root, path, limit, skip, palette, n_exact, bits, vocab, layout, spec, output, tag) = args
     _Encoder.setup(palette, n_exact, bits, vocab, layout)
-    return _Encoder.encode_shard(root, path, limit, skip, spec) + (Path(path).name,)
+    directory = Path(output)
+
+    # 按小块处理并即时落盘：一个分片的全部序列在内存里会占到数 GB，
+    # 多个进程并行时足以把内存耗尽。分块让单进程占用与分片大小无关
+    processed = 0
+    written = 0
+    parts: list[str] = []
+    while limit is None or processed < limit:
+        take = CHUNK if limit is None else min(CHUNK, limit - processed)
+        rows = _rows(Path(root), Path(path), spec, take, skip + processed)
+        if not rows:
+            break
+        stage_one, stage_two = _Encoder.encode_rows(rows, spec)
+        name = f"{tag}-{len(parts):04d}"
+        one = _write_shard(directory / "stage1", name, stage_one)
+        _write_shard(directory / "stage2", name, stage_two)
+        processed += len(rows)
+        written += one[0]
+        del stage_one, stage_two
+        parts.append(name)
+
+    return processed, written, written, Path(path).name, parts
 
 
 # 内置的数据源描述，CLI 与配置按名字引用
@@ -495,27 +517,45 @@ def prepare(
         per_file = None if limit is None else max(1, limit // max(1, len(paths)))
         for path in paths:
             for skip, take in _segments(path, per_file, worker_count):
+                tag = f"part-{len(jobs):03d}"
                 jobs.append(
-                    (str(root), str(path), take, skip, palette, n_exact, bits, vocab, layout, spec)
+                    (
+                        str(root),
+                        str(path),
+                        take,
+                        skip,
+                        palette,
+                        n_exact,
+                        bits,
+                        vocab,
+                        layout,
+                        spec,
+                        str(output),
+                        tag,
+                    )
                 )
 
     print(f"[3/4] 编码图像（{len(jobs)} 个分片，{worker_count} 个进程）", flush=True)
 
-    results: list[tuple] = []
+    tags: list[str] = []
+    done = 0
+
+    def collect(result: tuple) -> None:
+        nonlocal done
+        count, _, _, name, parts = result
+        tags.extend(parts)
+        done += count
+        print(f"  {name}: {count} 张，累计 {done} 张", flush=True)
+
     if worker_count == 1:
         for job in jobs:
-            results.append(_encode_worker(job))
-            print(f"  {results[-1][-1]}: {results[-1][2]} 张", flush=True)
+            collect(_encode_worker(job))
     else:
         with ProcessPoolExecutor(max_workers=worker_count) as pool:
             for result in pool.map(_encode_worker, jobs):
-                results.append(result)
-                done = sum(item[2] for item in results)
-                print(f"  {result[-1]}: {result[2]} 张，累计 {done} 张", flush=True)
+                collect(result)
 
-    stage_one = [sequence for item in results for sequence in item[0]]
-    stage_two = [sequence for item in results for sequence in item[1]]
-    if not stage_one:
+    if not tags:
         raise RuntimeError("没有编码出任何样本")
 
     stats = {
@@ -527,6 +567,8 @@ def prepare(
         "max_tags": MAX_TAGS,
         "max_run": MAX_RUN,
         "vocab_total": layout.vocab_size,
+        # 阶段二每个档位保留的细块数，None 表示全部。复核脚本据此还原取样
+        "stage_two_blocks": resolved[0][1].stage_two_blocks,
         "tiers": [
             {
                 "height": tier.height,
@@ -539,8 +581,8 @@ def prepare(
             for tier in TIERS
         ],
     }
-    stats.update(_write_stage(output / "stage1", stage_one, "stage1"))
-    stats.update(_write_stage(output / "stage2", stage_two, "stage2"))
+    stats.update(_merge_stage(output / "stage1", tags, "stage1"))
+    stats.update(_merge_stage(output / "stage2", tags, "stage2"))
     (output / "meta.json").write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
     print(
         f"[4/4] 完成：阶段一 {stats['stage1_samples']:,} 条（中位 {stats['stage1_length_median']:.0f} token），"
@@ -550,13 +592,37 @@ def prepare(
     return stats
 
 
-def _write_stage(directory: Path, sequences: list[np.ndarray], prefix: str) -> dict:
-    """把一个阶段的序列列表写成分段存储，返回该阶段的统计。"""
+def _write_shard(directory: Path, tag: str, sequences: list[np.ndarray]) -> tuple[int, int]:
+    """把一个分片的序列就地写成文件，返回样本数与 token 总数。
+
+    分片直接落盘而不是回传给父进程：十万张图的规模下，所有分片的序列在内存里
+    聚齐需要数 GB，父进程会因内存耗尽被系统终止。
+    """
     directory.mkdir(parents=True, exist_ok=True)
-    lengths = [len(sequence) for sequence in sequences]
-    merged = np.concatenate([sequence.astype(np.int32) for sequence in sequences])
+    lengths = np.fromiter((len(item) for item in sequences), dtype=np.int64, count=len(sequences))
+    merged = np.concatenate(sequences).astype(np.int32) if sequences else np.zeros(0, np.int32)
+    np.save(directory / f"{tag}.tokens.npy", merged)
+    np.save(directory / f"{tag}.lengths.npy", lengths)
+    return len(lengths), int(lengths.sum())
+
+
+def _merge_stage(directory: Path, tags: list[str], prefix: str) -> dict:
+    """按分片顺序拼成单个 tokens 与 offsets 文件，返回该阶段的统计。"""
+    directory.mkdir(parents=True, exist_ok=True)
+    lengths = np.concatenate([np.load(directory / f"{tag}.lengths.npy") for tag in tags])
     offsets = np.zeros(len(lengths) + 1, dtype=np.int64)
     np.cumsum(lengths, out=offsets[1:])
+
+    # 先按总量分配，再逐片填入，任一时刻只多驻留一个分片
+    merged = np.empty(int(offsets[-1]), dtype=np.int32)
+    cursor = 0
+    for tag in tags:
+        part = np.load(directory / f"{tag}.tokens.npy")
+        merged[cursor : cursor + len(part)] = part
+        cursor += len(part)
+        (directory / f"{tag}.tokens.npy").unlink()
+        (directory / f"{tag}.lengths.npy").unlink()
+
     np.save(directory / "tokens.npy", merged)
     np.save(directory / "offsets.npy", offsets)
 
