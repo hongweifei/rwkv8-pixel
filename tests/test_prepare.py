@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
-from pixel.data.prepare import _Encoder
+from pixel.data.prepare import _Encoder, _spread
 
 
 def test_downsample_takes_mode_not_mean() -> None:
@@ -56,3 +57,26 @@ def test_downsample_preserves_shape_for_repeated_codes() -> None:
     out = _Encoder._downsample(codes, 4, 4)
     assert out.shape == (4, 4)
     assert (out == 4).all()
+
+
+def test_spread_keeps_all_when_under_limit() -> None:
+    items = list(range(10))
+    assert _spread(items, None) == items
+    assert _spread(items, 10) == items
+    assert _spread(items, 20) == items
+
+
+def test_spread_picks_evenly_across_the_range() -> None:
+    """等距抽取让留下的块覆盖整个区域，而不是只留左上角。"""
+    items = list(range(100))
+    picked = _spread(items, 10)
+    assert len(picked) == 10
+    assert picked == [0, 10, 20, 30, 40, 50, 60, 70, 80, 90]
+    # 首尾都要覆盖到
+    assert picked[0] == items[0]
+    assert picked[-1] >= items[-10]
+
+
+def test_spread_rejects_non_positive_limit() -> None:
+    with pytest.raises(ValueError, match="上限"):
+        _spread(list(range(5)), 0)

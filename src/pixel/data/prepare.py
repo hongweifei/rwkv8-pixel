@@ -70,6 +70,10 @@ class SourceSpec:
     convert_colors: int = 0
     # 每张图产出几个分辨率档。1 表示只取源尺寸对应的档，None 表示全部
     tier_levels: int | None = None
+    # 每个档位最多取几个细块进阶段二。None 表示全部。
+    # 一张图的全部分块在三个档位下约一百五十个，数据量上万后阶段二会膨胀到
+    # 上千万条；按等距抽取可以保留跨图的多样性，同时把总量控制在可训练的规模
+    stage_two_blocks: int | None = None
 
 
 def tokenize(text: str) -> list[str]:
@@ -208,6 +212,20 @@ def _rows(root: Path, path: Path, spec: SourceSpec, limit: int | None, skip: int
     return out
 
 
+def _spread(items: list, limit: int | None) -> list:
+    """按等距抽取把列表裁到 ``limit`` 项，保持覆盖整个区域。
+
+    顺序截断只会留下左上角的一块，抽出的样本在空间上偏斜；等距抽取让留下的块
+    均匀分布，跨图的多样性也不受影响。
+    """
+    if limit is None or len(items) <= limit:
+        return items
+    if limit <= 0:
+        raise ValueError(f"阶段二的块数上限必须为正数，收到 {limit}")
+    step = len(items) / limit
+    return [items[int(index * step)] for index in range(limit)]
+
+
 class _Encoder:
     """子进程侧的编码器：调色板与词表在进程内初始化一次，之后逐张复用。
 
@@ -271,7 +289,8 @@ class _Encoder:
                         dtype=np.int32,
                     )
                 )
-                for sample in split_blocks(fine, coarse, tier.ratio, tier.block):
+                blocks = split_blocks(fine, coarse, tier.ratio, tier.block)
+                for sample in _spread(blocks, spec.stage_two_blocks):
                     stage_two.append(
                         np.asarray(
                             stage_two_sequence(layout, tier.index, tag_ids, sample, MAX_TAGS),
@@ -440,6 +459,7 @@ def prepare(
             is_illustration=entry.get("is_illustration", False),
             convert_colors=entry.get("convert_colors", 0),
             tier_levels=entry.get("tier_levels"),
+            stage_two_blocks=entry.get("stage_two_blocks"),
         )
         root = Path(entry["root"])
         paths = sorted(root.glob(spec.pattern))

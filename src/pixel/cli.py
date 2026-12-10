@@ -27,6 +27,9 @@ def prepare(
     vocab_size: Annotated[int, typer.Option(help="描述词表容量")] = 4000,
     limit: Annotated[int | None, typer.Option(help="最多处理多少张，用于快速试跑")] = None,
     palette_samples: Annotated[int | None, typer.Option(help="统计调色板时每个分片最多取多少张")] = 3000,
+    stage_two_blocks: Annotated[
+        int | None, typer.Option(help="每个档位最多取几个细块进阶段二，缺省取全部")
+    ] = None,
     workers: Annotated[int | None, typer.Option(help="编码进程数，缺省按 CPU 核数")] = None,
 ) -> None:
     """整理数据集：调色板、描述词表与两阶段的游程编码缓存。"""
@@ -34,6 +37,9 @@ def prepare(
     from .data.prepare import prepare as run
 
     entries = [_parse_source(text) for text in source]
+    for entry in entries:
+        if stage_two_blocks is not None:
+            entry["stage_two_blocks"] = stage_two_blocks
     run(
         resolve_sources(entries),
         output,
