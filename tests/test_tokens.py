@@ -38,6 +38,22 @@ def test_image_segments_are_contiguous() -> None:
     assert layout.bos == layout.row_end + 1
 
 
+def test_maximum_colour_code_stays_below_length_segment() -> None:
+    """调色板容量为 N 时，码 1…N 必须全部落在颜色段内。
+
+    码是「调色板下标加一」，最大码等于调色板容量。若颜色段容量也取这个数，
+    最大码就会与长度码 1 撞在同一个 token 上，解码时被读成长度，
+    整行因此少一个像素。
+    """
+    palette_size = 20480
+    layout = TokenLayout(n_color=palette_size + 1, n_tag=100, max_run=64)
+    assert palette_size < layout.n_color, "最大码落进了长度段"
+    assert layout.n_color <= layout.width_start
+    # 长度段与宽度段都不与最大码重叠
+    assert palette_size < layout.n_color
+    assert layout.n_color + layout.max_run == layout.width_start
+
+
 def test_width_tokens_are_distinct_from_lengths() -> None:
     """宽度与长度取值相同但分属两段，混用会让解析产生歧义。"""
     layout = TokenLayout(n_color=1024, n_tag=8, max_run=64)

@@ -318,10 +318,8 @@ class _Encoder:
     def _codes(image: Image.Image, mapper: PaletteMapper, width: int, height: int) -> np.ndarray:
         """把图像解成 ``height × width`` 的调色板下标图，0 表示透明。
 
-        一律用面积平均缩放。``pixelize`` 按长边对齐、短边按比例取整，与档位尺寸
-        常差几个像素（如 181×256 对目标 192×256）；若把这点差距当成放大而用双线性，
-        就会凭空插值出不存在的像素，模型学到的便是假细节。实测过半的档位实例
-        落在这种「差几像素」的情形里。
+        缩放一律用面积平均。``pixelize`` 已按档位尺寸输出，正常不会走到缩放这一步；
+        保留它是为了让本函数对任意输入尺寸都成立。
         """
         rgba = image.convert("RGBA")
         if rgba.size != (width, height):
@@ -459,7 +457,15 @@ def prepare(
     vocab = build_vocab(resolved, vocab_size)
     (output / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
 
-    layout = TokenLayout(n_color=len(palette), n_tag=len(vocab), n_grid=len(TIERS))
+    # 码 0 表示透明，调色板的第 i 个颜色用码 i+1，因此最大码等于调色板容量。
+    # 颜色段必须留出这一个位置，否则最大码会与长度码 1 撞在同一个 token 上，
+    # 那一像素在解码时会被读成长度而使整行少一个像素
+    layout = TokenLayout(n_color=len(palette) + 1, n_tag=len(vocab), n_grid=len(TIERS))
+    if len(palette) >= layout.n_color:
+        raise ValueError(
+            f"调色板的 {len(palette)} 个颜色需要码 1…{len(palette)}，"
+            f"超出颜色段容量 {layout.n_color}"
+        )
     worker_count = max(1, workers if workers is not None else (os.cpu_count() or 1))
 
     # 任务按「文件 × 行区间」切分。清单类数据源只有一个文件，按行切成多段才能
