@@ -1,28 +1,31 @@
-data: data/two-stage
+data: data/two-stage-100k
 output: out/stage2
 device: auto
 
-# 阶段二：以粗图为条件，把细块细化到细网格。
-# 与阶段一共用词表与主干结构，只是序列里多了粗图段，目标是细块。
+# 阶段二：以粗图为条件，把一个细块细化到细网格。
+# 每张图每个档位取六个细块，共一百八十万条样本，每轮约十亿 token。
 d_model: 512
 n_layer: 12
 n_head: 8
 ffn_ratio: 4.0
 head_dim: 768
-chunk: 128
+
+# 与阶段一同值：实测块长 256 每步 1.05 秒、26.8k token 每秒，
+# 块长 128 为 1.44 秒、19.5k。分块只改变时间混合的切分方式，不影响结果。
+chunk: 256
 grad_checkpoint: true
 deepembed: true
 rosa: true
-
-# 与阶段一相同：编译在这个规模上不可行，关闭后首次调用即可开始训练
 compile: false
 
-# 每块中位四百 token：三档合计二百九十二万块、十七亿六千万 token。
-# 按 token 预算出批与 128 取整补齐后，实测每轮约十七小时。
 epochs: 1
 token_budget: 32768
 max_batch: 32
-lr: 0.0012
+accumulate: 2
+
+# 载入阶段一权重后优化器从零开始，学习率取与阶段一相同的峰值，
+# 阶段一在该值下稳定收敛
+lr: 0.0006
 weight_decay: 0.01
 warmup_ratio: 0.03
 final_div_factor: 20
@@ -34,5 +37,4 @@ log_interval: 200
 val_ratio: 0.02
 split_seed: 0
 
-# 与阶段一相同：长度码降权，避免细块退化为大块单色
 length_weight: 1.0
