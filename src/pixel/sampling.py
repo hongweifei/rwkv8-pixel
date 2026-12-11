@@ -7,19 +7,21 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from .data.dataset import build_layout
-from .data.prepare import tokenize
 from .device import describe_device, resolve_device
 from .rwkv8 import ModelConfig, PixelLM
 from .sample import Condition, build_prefix, grid_to_rgba, sample_codes, sequence_to_grid
 from .tiers import TIERS
 from .tokens import TokenLayout
 from .visual import grid_image
+
+_WORDS = re.compile(r"[a-z0-9]+")
 
 
 def load_model(
@@ -53,12 +55,30 @@ def load_model(
 
 
 def encode_prompt(prompt: str, vocab: list[str], max_tags: int) -> list[int]:
-    """描述按词表切词，未登录词丢弃。"""
+    """把描述切成词表中的词，未登录的部分丢弃。
+
+    词表里有大量多词条目，例如 ``long hair``、``looking at viewer``。按单字切词会
+    让这些条目永远匹配不上，描述里的大部分信息因此丢失。这里按最长的匹配取词：
+    从当前位置尽量吃掉更多的词，命中词表就前移，否则跳过一个词。
+    """
     index = {word: position for position, word in enumerate(vocab)}
-    words = [index[word] for word in tokenize(prompt) if word in index]
-    if not words:
+    longest = max((len(entry.split()) for entry in vocab), default=1)
+
+    words = _WORDS.findall(prompt.lower().replace("_", " "))
+    picked: list[int] = []
+    position = 0
+    while position < len(words):
+        for span in range(min(longest, len(words) - position), 0, -1):
+            candidate = " ".join(words[position : position + span])
+            if candidate in index:
+                picked.append(index[candidate])
+                position += span
+                break
+        else:
+            position += 1
+    if not picked:
         raise SystemExit(f"描述里没有一个词在词表中：{prompt}")
-    return words[:max_tags]
+    return picked[:max_tags]
 
 
 def pick_tier(length: int, aspect: str) -> int:
