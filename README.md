@@ -104,9 +104,13 @@ uv run pixel train --config configs/stage1-5090.yaml --stage 1
 uv run pixel train --config configs/stage2-5090.yaml --stage 2
 ```
 
-`configs/stage1-5090.yaml` 面向 RTX 5090：12 层 512 维、两亿四千万参数。两份配置都关闭 `torch.compile`：词表两万四千余、参数两亿四千万时，编译单个形状八分钟以上仍未完成，而关闭后首次调用只要一至三秒。
+`configs/stage1-5090.yaml` 面向 RTX 5090：12 层 512 维、两亿四千万参数。两份配置都关闭 `torch.compile`：同批次出现十余种形状，编译后每步 32.4 秒，未编译只要 1.44 秒。
+
+块内并行的时间步长取 256。实测每步 1.05 秒、26.8k token 每秒，块长 128 时为 1.44 秒、19.5k，块长 64 时为 1.88 秒、15.0k，峰值显存都是 13.3 GiB。
 
 出批按 token 预算而非样本数：每批约三万两千 token，短样本给大批、长样本给小批。实测序列一千时批四为 14.0k tok/s、批三十二为 36.6k，固定样本数会让短样本吃不满算力。补齐到 128 的整数倍，浪费控制在 1.04 至 1.12 倍。
+
+训练关闭梯度检查点会显存不足，因此保持开启。
 
 每轮末用验证集生成预览，写到 `out/stage1/stage1-epochNNN.png`。
 
@@ -137,8 +141,12 @@ uv run pixel reconstruct --config configs/stage1-5090.yaml --count 8
 | `bench_palette_capacity.py` | 调色板容量与最近邻距离 |
 | `bench_block_real.py` | 真实语料下的块边长与序列长度 |
 | `bench_sequence.py` | 长序列的吞吐与显存 |
-| `bench_train_step.py` | 训练步的吞吐与编译开销 |
+| `bench_config.py` | 编译开关、梯度检查点、分块长度对吞吐的影响 |
 | `check_data_quality.py` | 各档位样本分布与三形态对照 |
+| `verify_data_chain.py` | 从原图重算像素化结果，与已保存的 token 逐像素比对 |
+| `diag_accuracy.py` | 教师强制下按 token 类别的准确率 |
+| `diag_generation.py` | 自由生成的尺寸与结构偏差 |
+| `diag_prompt.py` | 同一档位下多提示词的生成对照 |
 | `preview_stage1.py` | 从权重生成预览 |
 
 ## 测试
