@@ -140,10 +140,13 @@ class PixelLM(nn.Module):
         allowed_tokens: torch.Tensor | None = None,
         min_tokens: dict[int, int] | None = None,
         sample_rows: int = 32,
+        token_filter=None,
     ) -> list[list[int]]:
         """按批做增量采样，每个样本在遇到停止符后停止记录，返回各自的 token 序列。
 
         allowed_tokens 是词表长度的布尔掩码，用于纯图像段采样时屏蔽文本与结构标记。
+        token_filter 是 (已生成序列, 步数) 到 (批, 词表) 掩码的函数，用于按格式逐步
+        收紧可选范围；两者可同时给出，掩码取交。
         状态只前进一次，逐 token 的代价与已有长度无关；同批样本共享前缀长度。
 
         采样在概率最高的 ``sample_rows`` 个候选上做：词表里 1,024 个调色板下标
@@ -177,6 +180,8 @@ class PixelLM(nn.Module):
             scores = logits[:, -1].float()
             if allowed_tokens is not None:
                 scores = scores.masked_fill(~allowed_tokens, float("-inf"))
+            if token_filter is not None:
+                scores = scores.masked_fill(~token_filter(codes, step), float("-inf"))
             if min_tokens:
                 for token, minimum in min_tokens.items():
                     active = torch.tensor([len(codes[row]) < minimum for row in range(batch)], device=device)

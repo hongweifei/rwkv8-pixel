@@ -65,6 +65,86 @@ def image_mask(layout: TokenLayout, device: torch.device) -> torch.Tensor:
     return mask
 
 
+class RowGrammar:
+    """按格式约束解码：每行铺满给定列数，行数固定，行内交替出现颜色与游程长度。
+
+    行宽与行数由档位完全决定，生成时不必再猜。约束掉这两项之后，模型只需负责
+    颜色与分段，自由生成的结构偏差不再累积成错位的画面。
+
+    状态按行推进，每次只处理新出现的 token，避免逐步重扫整条序列。
+    """
+
+    def __init__(
+        self,
+        layout: TokenLayout,
+        heights: Sequence[int],
+        widths: Sequence[int],
+        device: torch.device,
+    ) -> None:
+        if len(heights) != len(widths):
+            raise ValueError(f"行数与列数的数量不一致：{len(heights)} 对 {len(widths)}")
+        for width in widths:
+            if not 1 <= width <= layout.max_run:
+                raise ValueError(f"列数 {width} 超出可表示范围 1…{layout.max_run}")
+        self.layout = layout
+        self.heights = list(heights)
+        self.widths = list(widths)
+        self.device = device
+        self.rows = [0] * len(self.widths)
+        self.remaining = list(self.widths)
+        self.phase = ["width"] * len(self.widths)
+        self.seen = [0] * len(self.widths)
+
+    def allow(self, codes: list[list[int]], step: int) -> torch.Tensor:
+        """返回 (batch, 词表) 的可选掩码。``step`` 由采样循环给出，状态自持不依赖它。"""
+        del step
+        layout = self.layout
+        mask = torch.zeros(len(codes), layout.vocab_size, dtype=torch.bool)
+
+        for row, sequence in enumerate(codes):
+            self._advance(row, sequence)
+            mask[row, self._allowed(row)] = True
+        return mask.to(self.device)
+
+    def _advance(self, row: int, sequence: list[int]) -> None:
+        """把该行新出现的 token 吃掉，推进状态。"""
+        while self.seen[row] < len(sequence):
+            token = sequence[self.seen[row]]
+            self.seen[row] += 1
+            phase = self.phase[row]
+            if phase == "width":
+                self.phase[row] = "colour"
+            elif phase == "colour":
+                self.phase[row] = "length"
+            elif phase == "length":
+                used = token - self.layout.n_color + 1
+                self.remaining[row] -= used
+                self.phase[row] = "row_end" if self.remaining[row] <= 0 else "colour"
+            elif phase == "row_end":
+                self.rows[row] += 1
+                if self.rows[row] >= self.heights[row]:
+                    self.phase[row] = "stop"
+                else:
+                    self.phase[row] = "width"
+                    self.remaining[row] = self.widths[row]
+            elif phase == "stop":
+                self.phase[row] = "done"
+
+    def _allowed(self, row: int) -> list[int]:
+        layout = self.layout
+        phase = self.phase[row]
+        if phase == "width":
+            return [layout.width_id(self.widths[row])]
+        if phase == "colour":
+            return list(range(layout.n_color))
+        if phase == "length":
+            longest = max(1, min(self.remaining[row], layout.max_run))
+            return [layout.n_color + length - 1 for length in range(1, longest + 1)]
+        if phase == "row_end":
+            return [layout.row_end]
+        return [layout.img_end]
+
+
 @torch.no_grad()
 def sample_codes(
     model,
@@ -75,10 +155,22 @@ def sample_codes(
     max_tokens: int = 1600,
     use_amp: bool = False,
     generator: torch.Generator | None = None,
+    height: Sequence[int] | None = None,
+    width: Sequence[int] | None = None,
 ) -> list[list[int]]:
-    """按批采样图像段，返回每条样本生成的 token（到 IMG_END 为止）。"""
+    """按批采样图像段，返回每条样本生成的 token（到 IMG_END 为止）。
+
+    给出 ``height`` 与 ``width`` 时按格式约束解码，每条的列数与行数严格等于对应档位
+    规定的值，行内游程也恰好铺满；省略时只放开格式允许的词类，行数与列数由模型
+    自行决定。两个参数按批内顺序逐条给出。
+    """
     layout = model.cfg.layout
     mask = image_mask(layout, device)
+    grammar = (
+        RowGrammar(layout, height, width, device)
+        if height is not None and width is not None
+        else None
+    )
     with maybe_autocast(device, use_amp):
         return model.generate_batch(
             prefix,
@@ -88,6 +180,7 @@ def sample_codes(
             generator=generator,
             stop_tokens={layout.img_end},
             allowed_tokens=mask,
+            token_filter=grammar.allow if grammar is not None else None,
         )
 
 

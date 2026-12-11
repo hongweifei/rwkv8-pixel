@@ -73,6 +73,8 @@ def main() -> None:
         max_tokens=8192,
         use_amp=True,
         generator=generator,
+        height=[TIERS[index].coarse_height for index in tiers_used],
+        width=[TIERS[index].coarse_width for index in tiers_used],
     )
 
     generated = []

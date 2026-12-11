@@ -117,6 +117,8 @@ def run_sample(
         max_tokens=tier.coarse_height * tier.coarse_width * 4,
         use_amp=bool(config.get("bf16", True)),
         generator=generator,
+        height=[tier.coarse_height] * num,
+        width=[tier.coarse_width] * num,
     )
 
     height, width = tier.coarse_height, tier.coarse_width

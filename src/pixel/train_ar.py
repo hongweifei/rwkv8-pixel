@@ -365,6 +365,8 @@ def preview(
         top_k=64,
         max_tokens=4096,
         use_amp=use_amp,
+        height=[height for height, _ in sizes],
+        width=[width for _, width in sizes],
     )
     images = []
     for sequence, (height_px, width_px) in zip(sequences, sizes, strict=True):
