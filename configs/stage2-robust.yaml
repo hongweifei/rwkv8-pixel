@@ -1,0 +1,42 @@
+data: data/two-stage-100k
+output: out/stage2-robust
+device: auto
+
+# 阶段二的条件鲁棒性微调：从已训练的阶段二权重出发，只在有预测粗图的那部分
+# 样本上继续训练，条件换成阶段一自己的输出。
+#
+# 自由生成时阶段二拿到的是阶段一的粗图，而正式训练时见的是真值；两者平均
+# 色距一百零二，正是细化结果块间跳变的成因。让它在真实条件下练一段，
+# 判断条件是能否被补偿。
+d_model: 512
+n_layer: 12
+n_head: 8
+ffn_ratio: 4.0
+head_dim: 768
+chunk: 256
+grad_checkpoint: true
+deepembed: true
+rosa: true
+compile: false
+
+epochs: 2
+token_budget: 32768
+max_batch: 64
+accumulate: 2
+lr: 0.0004
+weight_decay: 0.01
+warmup_ratio: 0.03
+final_div_factor: 20
+grad_clip: 1.0
+bf16: true
+num_workers: 8
+log_interval: 100
+
+val_ratio: 0.02
+split_seed: 0
+
+# 预测粗图覆盖前三万组，每组六条，因此上限取十八万
+max_samples: 180000
+coarse_mix: 1.0
+
+length_weight: 1.0

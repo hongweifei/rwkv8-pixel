@@ -119,6 +119,11 @@ def train(
     val_size = max(1, int(total * config.get("val_ratio", 0.02)))
     val_indices = np.sort(order[:val_size])
     train_indices = np.sort(order[val_size:])
+    # 限定训练样本数，用于在小范围上验证一类改动；预测粗图只覆盖靠前的样本组，
+    # 因此取排序后的前缀，落在这个范围里的样本才有预测可用
+    limit = config.get("max_samples")
+    if limit is not None:
+        train_indices = train_indices[: int(limit)]
     # 只有训练集混入模型自己的粗图预测，验证集始终用真值条件，指标才可比
     coarse_mix = float(config.get("coarse_mix", 0.0)) if stage == 2 else 0.0
     train_set = TokenDataset(
