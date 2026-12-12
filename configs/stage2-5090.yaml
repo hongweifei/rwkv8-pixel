@@ -20,7 +20,10 @@ compile: false
 
 epochs: 1
 token_budget: 32768
-max_batch: 32
+# 阶段二的样本短，均值约六百 token。每批条数上限设为六十四，一批才刚好填满
+# 三万两千 token 的预算；上限取三十二时每批只有约一万九千 token，
+# 算力利用率减半，实测吞吐从 26.8k 掉到 14.3k token 每秒。
+max_batch: 64
 accumulate: 2
 
 # 载入阶段一权重后优化器从零开始，学习率取与阶段一相同的峰值，
