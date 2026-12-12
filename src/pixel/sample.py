@@ -60,7 +60,8 @@ def image_mask(layout: TokenLayout, device: torch.device) -> torch.Tensor:
     """
     start, stop = layout.image_slice
     mask = torch.zeros(layout.vocab_size, dtype=torch.bool, device=device)
-    mask[start:stop] = True
+    # 零号色表示透明，而制备数据里没有透明像素；放开它只会让模型整片输出空白
+    mask[start + 1 : stop] = True
     mask[layout.img_end] = True
     return mask
 
@@ -126,7 +127,7 @@ class RowGrammar:
         layout: TokenLayout, colour_ids: Sequence[np.ndarray] | None
     ) -> tuple[torch.Tensor, dict[tuple, int], list[int]]:
         """把各阶段的可选集叠成 (阶段数, 词表) 的布尔表，并给出阶段到行号的映射。"""
-        entries: list[list[int]] = [list(range(layout.n_color))]
+        entries: list[list[int]] = [list(range(1, layout.n_color))]
         keys: dict[tuple, int] = {("colour", 0): 0}
         for width in range(1, layout.max_run + 1):
             keys[("width", width)] = len(entries)

@@ -72,7 +72,8 @@ def test_grammar_only_allows_expected_classes() -> None:
 
     codes[0].append(layout.width_id(6))
     mask = grammar.allow(codes, 0)
-    assert torch.nonzero(mask[0]).flatten().tolist() == list(range(layout.n_color))
+    # 零号色表示透明，制备数据里没有透明像素，因此不在可选范围内
+    assert torch.nonzero(mask[0]).flatten().tolist() == list(range(1, layout.n_color))
 
     codes[0].append(5)
     mask = grammar.allow(codes, 0)

@@ -33,8 +33,9 @@ def test_image_mask_allows_stop_token() -> None:
     layout = _layout()
     mask = image_mask(layout, torch.device("cpu"))
     assert bool(mask[layout.img_end]), "IMG_END 被掩掉会让生成永不停止"
-    # 颜色、长度、宽度、行尾都在可选范围内
-    assert bool(mask[0])
+    # 零号色表示透明，制备数据里没有透明像素，因此被排除
+    assert not bool(mask[0])
+    assert bool(mask[1])
     assert bool(mask[layout.n_color])
     assert bool(mask[layout.width_id(16)])
     assert bool(mask[layout.row_end])
