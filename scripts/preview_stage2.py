@@ -20,6 +20,7 @@ from pixel.runs import decode_rows, parse_rows  # noqa: E402
 from pixel.sample import (  # noqa: E402
     Condition,
     build_prefix_stage_two,
+    colour_candidates,
     grid_to_rgba,
     sample_codes,
 )
@@ -56,6 +57,12 @@ def main() -> None:
     parser.add_argument("--count", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--block-batch", type=int, default=64)
+    parser.add_argument(
+        "--colour-radius",
+        type=float,
+        default=0.0,
+        help="候选色限制在粗图颜色的多少距离内，取 0 表示不限制",
+    )
     parser.add_argument("--output", type=Path, default=Path("scratch/preview-both-stages.png"))
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
@@ -113,7 +120,7 @@ def main() -> None:
         refined: list[StageTwoSample] = []
         for start in range(0, len(targets), args.block_batch):
             chunk = targets[start : start + args.block_batch]
-            prefixes, sizes = [], []
+            prefixes, sizes, candidates = [], [], []
             for item in chunk:
                 prefixes.append(
                     build_prefix_stage_two(
@@ -126,6 +133,12 @@ def main() -> None:
                         min(block, tier.height - item.origin[0]),
                         min(block, tier.width - item.origin[1]),
                     )
+                )
+                # 候选色限制在该块粗图的邻域内，消掉块间的颜色跳变
+                candidates.append(
+                    colour_candidates(palette, item.coarse, args.colour_radius)
+                    if args.colour_radius > 0
+                    else None
                 )
             width = max(len(item) for item in prefixes)
             batch = torch.full((len(prefixes), width), layout.pad, dtype=torch.long)
@@ -140,6 +153,7 @@ def main() -> None:
                 max_tokens=width * 6,
                 use_amp=True,
                 generator=torch.Generator().manual_seed(args.seed),
+                colour_ids=None if any(item is None for item in candidates) else candidates,
                 height=[height for height, _ in sizes],
                 width=[columns for _, columns in sizes],
             )

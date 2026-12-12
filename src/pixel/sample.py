@@ -65,11 +65,31 @@ def image_mask(layout: TokenLayout, device: torch.device) -> torch.Tensor:
     return mask
 
 
+def colour_candidates(palette: np.ndarray, region: np.ndarray, radius: float) -> np.ndarray:
+    """粗图区域里出现的颜色附近的所有调色板下标，作为该块的候选色。
+
+    细像素与它所在粗格的颜色距离中位只有二点八（随机取两色为一百五十七），
+    因此把候选色限制在这个邻域内是安全的，同时能消掉块与块之间的颜色跳变。
+
+    返回的是颜色 token 的取值，即调色板下标加一。
+    """
+    seeds = np.unique(region[region > 0] - 1)
+    if seeds.size == 0:
+        return np.arange(1, len(palette) + 1)
+    values = palette.astype(np.float32)
+    distance = np.linalg.norm(
+        values[None, :, :] - values[seeds][:, None, :], axis=2
+    )
+    return np.flatnonzero((distance <= radius).any(axis=0)) + 1
+
+
 class RowGrammar:
     """按格式约束解码：每行铺满给定列数，行数固定，行内交替出现颜色与游程长度。
 
     行宽与行数由档位完全决定，生成时不必再猜。约束掉这两项之后，模型只需负责
     颜色与分段，自由生成的结构偏差不再累积成错位的画面。
+
+    可选的 ``colour_ids`` 按行给出候选色，用于把每一块的颜色限制在它粗图的邻域内。
 
     状态按行推进，每次只处理新出现的 token，避免逐步重扫整条序列。
     """
@@ -80,12 +100,15 @@ class RowGrammar:
         heights: Sequence[int],
         widths: Sequence[int],
         device: torch.device,
+        colour_ids: Sequence[np.ndarray] | None = None,
     ) -> None:
         if len(heights) != len(widths):
             raise ValueError(f"行数与列数的数量不一致：{len(heights)} 对 {len(widths)}")
         for width in widths:
             if not 1 <= width <= layout.max_run:
                 raise ValueError(f"列数 {width} 超出可表示范围 1…{layout.max_run}")
+        if colour_ids is not None and len(colour_ids) != len(widths):
+            raise ValueError(f"候选色的行数 {len(colour_ids)} 与批 {len(widths)} 不一致")
         self.layout = layout
         self.heights = list(heights)
         self.widths = list(widths)
@@ -96,10 +119,12 @@ class RowGrammar:
         self.seen = [0] * len(self.widths)
         # 每种阶段的可选集都是固定的，预先叠成一张表，逐步只做一次按行查表。
         # 每步重新分配整张掩码是生成耗时的大头
-        self._table, self._keys = self._build_table(layout)
+        self._table, self._keys, self._colour_key = self._build_table(layout, colour_ids)
 
     @staticmethod
-    def _build_table(layout: TokenLayout) -> tuple[torch.Tensor, dict[tuple, int]]:
+    def _build_table(
+        layout: TokenLayout, colour_ids: Sequence[np.ndarray] | None
+    ) -> tuple[torch.Tensor, dict[tuple, int], list[int]]:
         """把各阶段的可选集叠成 (阶段数, 词表) 的布尔表，并给出阶段到行号的映射。"""
         entries: list[list[int]] = [list(range(layout.n_color))]
         keys: dict[tuple, int] = {("colour", 0): 0}
@@ -114,10 +139,20 @@ class RowGrammar:
         keys[("img_end", 0)] = len(entries)
         entries.append([layout.img_end])
 
-        table = torch.zeros(len(entries), layout.vocab_size, dtype=torch.bool)
+        extra = 0 if colour_ids is None else len(colour_ids)
+        table = torch.zeros(len(entries) + extra, layout.vocab_size, dtype=torch.bool)
         for index, allowed in enumerate(entries):
             table[index, allowed] = True
-        return table, keys
+
+        # 逐行的候选色各占一行，颜色阶段按行取各自的集合
+        colour_key: list[int] = []
+        for row, allowed in enumerate(colour_ids or ()):
+            if allowed.size == 0:
+                raise ValueError(f"第 {row} 行的候选色为空")
+            position = len(entries) + row
+            table[position, allowed] = True
+            colour_key.append(position)
+        return table, keys, colour_key
 
     def allow(self, codes: list[list[int]], step: int) -> torch.Tensor:
         """返回 (batch, 词表) 的可选掩码。``step`` 由采样循环给出，状态自持不依赖它。"""
@@ -133,7 +168,7 @@ class RowGrammar:
         if phase == "width":
             return self._keys[("width", self.widths[row])]
         if phase == "colour":
-            return self._keys[("colour", 0)]
+            return self._colour_key[row] if self._colour_key else self._keys[("colour", 0)]
         if phase == "length":
             return self._keys[("length", max(1, min(self.remaining[row], self.layout.max_run)))]
         if phase == "row_end":
@@ -177,16 +212,17 @@ def sample_codes(
     generator: torch.Generator | None = None,
     height: Sequence[int] | None = None,
     width: Sequence[int] | None = None,
+    colour_ids: Sequence[np.ndarray] | None = None,
 ) -> list[list[int]]:
     """按批采样图像段，返回每条样本生成的 token（到 IMG_END 为止）。
 
     给出 ``height`` 与 ``width`` 时按格式约束解码，每条的列数与行数严格等于对应档位
     规定的值，行内游程也恰好铺满；省略时只放开格式允许的词类，行数与列数由模型
-    自行决定。两个参数按批内顺序逐条给出。
+    自行决定。三个参数按批内顺序逐条给出。``colour_ids`` 限制每条的候选色。
     """
     layout = model.cfg.layout
     grammar = (
-        RowGrammar(layout, height, width, device)
+        RowGrammar(layout, height, width, device, colour_ids)
         if height is not None and width is not None
         else None
     )

@@ -123,3 +123,45 @@ def test_grammar_produces_expected_pixel_count() -> None:
     assert grid.shape == (3, 4)
     # 每个位置都由游程覆盖，不会留下透明占位
     assert np.isfinite(grid).all()
+
+
+def test_colour_candidates_restrict_to_neighbourhood() -> None:
+    """候选色只保留与区域内颜色相近的调色板下标。"""
+    from pixel.sample import colour_candidates
+
+    palette = np.array([[0, 0, 0], [255, 255, 255], [10, 10, 10], [250, 250, 250]], dtype=np.uint8)
+    region = np.array([[2, 2], [0, 0]], dtype=np.int64)  # 只有白色与透明
+    allowed = colour_candidates(palette, region, radius=30)
+    # 白色与近白色入选，黑色与近黑色被排除
+    assert allowed.tolist() == [2, 4]
+
+
+def test_colour_candidates_without_content_allows_everything() -> None:
+    from pixel.sample import colour_candidates
+
+    palette = np.array([[0, 0, 0], [255, 255, 255]], dtype=np.uint8)
+    allowed = colour_candidates(palette, np.zeros((2, 2), dtype=np.int64), radius=10)
+    assert allowed.tolist() == [1, 2]
+
+
+def test_grammar_uses_per_row_colour_sets() -> None:
+    """颜色阶段按行取各自的候选色。"""
+    layout = _layout()
+    allowed = [np.array([1, 2]), np.array([5])]
+    grammar = RowGrammar(layout, [1, 1], [4, 4], torch.device("cpu"), allowed)
+    mask = grammar.allow([[], []], 0)
+    # 行首先是宽度标记，走到颜色阶段再检查
+    codes = [[layout.width_id(4)], [layout.width_id(4)]]
+    mask = grammar.allow(codes, 0)
+    assert torch.nonzero(mask[0]).flatten().tolist() == [1, 2]
+    assert torch.nonzero(mask[1]).flatten().tolist() == [5]
+
+
+def test_grammar_rejects_mismatched_colour_rows() -> None:
+    layout = _layout()
+    try:
+        RowGrammar(layout, [1, 1], [4, 4], torch.device("cpu"), [np.array([1])])
+    except ValueError as error:
+        assert "候选色" in str(error)
+    else:
+        raise AssertionError("候选色行数不符时应当报错")
