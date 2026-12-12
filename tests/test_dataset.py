@@ -292,3 +292,19 @@ def test_coarse_mix_selection_is_stable_across_runs(tmp_path) -> None:
     second = TokenDataset(root, stage=2, coarse_mix=0.5)
     for index in range(len(first)):
         np.testing.assert_array_equal(first.sequence(index), second.sequence(index))
+
+
+def test_sampler_length_matches_iteration() -> None:
+    """报出的批数必须与真实产出的批数一致。
+
+    两者切批路径不同时，训练轮的进度条与学习率调度都会与实际步数脱节，
+    调度走完之后模型会带着零学习率继续空转。
+    """
+    rng = np.random.default_rng(0)
+    # 长短悬殊，让排序前后切出的批数明显不同
+    lengths = rng.integers(50, 4000, size=500)
+    sampler = LengthBucketSampler(
+        lengths, token_budget=8192, shuffle=True, drop_last=False, seed=3, max_batch=8
+    )
+    assert len(sampler) == len(list(iter(sampler)))
+    assert sum(len(batch) for batch in sampler) == len(lengths)

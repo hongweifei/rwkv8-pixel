@@ -1,0 +1,168 @@
+"""两阶段整图预览：阶段一出粗网格，阶段二逐块细化，拼回整图。
+
+对照原图与「仅阶段一」「阶段一加阶段二」三者，才能看出细化到底带来了什么。
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image, ImageDraw
+
+sys.path.insert(0, "src")
+
+from pixel.data import TokenDataset  # noqa: E402
+from pixel.runs import decode_rows, parse_rows  # noqa: E402
+from pixel.sample import (  # noqa: E402
+    Condition,
+    build_prefix_stage_two,
+    grid_to_rgba,
+    sample_codes,
+)
+from pixel.sampling import load_model  # noqa: E402
+from pixel.tiers import TIERS  # noqa: E402
+from pixel.twostage import (  # noqa: E402
+    StageTwoSample,
+    assemble,
+    block_count,
+    coarse_region,
+    encode_grid,
+)
+
+CELL = 192
+LABEL = 26
+
+
+def decode(sequence, layout, height: int, width: int) -> np.ndarray:
+    parsed = parse_rows(sequence, layout.n_color, layout.max_run, layout.width_start)
+    grid = decode_rows(parsed[:height], width)
+    if grid.shape != (height, width):
+        grid = np.pad(
+            grid, ((0, height - grid.shape[0]), (0, width - grid.shape[1])), mode="constant"
+        )
+    return grid
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", type=Path, default=Path("data/two-stage-100k"))
+    parser.add_argument("--stage1", type=Path, default=Path("out/stage1/best.pt"))
+    parser.add_argument("--stage2", type=Path, default=Path("out/stage2/best.pt"))
+    parser.add_argument("--count", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--block-batch", type=int, default=64)
+    parser.add_argument("--output", type=Path, default=Path("scratch/preview-both-stages.png"))
+    parser.add_argument("--device", default="cuda")
+    args = parser.parse_args()
+
+    device = torch.device(args.device)
+    coarse_model, layout, meta, val_indices = load_model(args.stage1, device)
+    fine_model, _, _, _ = load_model(args.stage2, device)
+    palette = np.load(args.data / "palette.npy")
+    dataset = TokenDataset(args.data, stage=1, indices=np.asarray(val_indices))
+    picks = np.random.default_rng(args.seed).choice(len(dataset), size=args.count, replace=False)
+
+    rows: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
+    for index in picks:
+        sequence = dataset.sequence(int(index))
+        tier = TIERS[int(sequence[1]) - layout.grid_start]
+        stop = int(np.flatnonzero(sequence == layout.img_start)[-1])
+        condition = Condition(words=[int(value) for value in sequence[2:stop] if value >= layout.tag_start])
+        prefix = sequence[: stop + 1]
+
+        # 阶段一：条件段已知，直接续写粗网格
+        generated = sample_codes(
+            coarse_model,
+            torch.from_numpy(prefix[None, :].astype(np.int64)).to(device),
+            device,
+            temperature=0.9,
+            top_k=64,
+            max_tokens=prefix.size * 4,
+            use_amp=True,
+            generator=torch.Generator().manual_seed(args.seed),
+            height=[tier.coarse_height],
+            width=[tier.coarse_width],
+        )
+        coarse = decode(generated[0], layout, tier.coarse_height, tier.coarse_width)
+
+        # 阶段二：每块配上它在粗图上的区域，成批细化
+        block = min(tier.block, tier.height, tier.width)
+        targets: list[StageTwoSample] = []
+        for top in range(0, tier.height, block):
+            for left in range(0, tier.width, block):
+                targets.append(
+                    StageTwoSample(
+                        coarse=coarse_region(coarse, top, left, block, tier.ratio),
+                        fine=np.zeros((0, 0), dtype=np.int64),
+                        origin=(top, left),
+                    )
+                )
+        assert len(targets) == block_count(tier.height, tier.width, block)
+
+        refined: list[StageTwoSample] = []
+        for start in range(0, len(targets), args.block_batch):
+            chunk = targets[start : start + args.block_batch]
+            prefixes, sizes = [], []
+            for item in chunk:
+                prefixes.append(
+                    build_prefix_stage_two(
+                        layout, condition, encode_grid(layout, item.coarse)
+                    )
+                )
+                sizes.append(item.coarse.shape)
+            width = max(len(item) for item in prefixes)
+            batch = torch.full((len(prefixes), width), layout.pad, dtype=torch.long)
+            for row, item in enumerate(prefixes):
+                batch[row, : len(item)] = torch.from_numpy(item.astype(np.int64))
+            pieces = sample_codes(
+                fine_model,
+                batch.to(device),
+                device,
+                temperature=0.9,
+                top_k=64,
+                max_tokens=width * 6,
+                use_amp=True,
+                generator=torch.Generator().manual_seed(args.seed),
+                height=[height for height, _ in sizes],
+                width=[columns for _, columns in sizes],
+            )
+            for item, piece in zip(chunk, pieces, strict=True):
+                height = min(block, tier.height - item.origin[0])
+                columns = min(block, tier.width - item.origin[1])
+                refined.append(
+                    StageTwoSample(
+                        coarse=item.coarse,
+                        fine=decode(piece, layout, height, columns),
+                        origin=item.origin,
+                    )
+                )
+
+        original = decode(
+            sequence[stop + 1 :].tolist(), layout, tier.coarse_height, tier.coarse_width
+        )
+        whole = assemble(tier.height, tier.width, refined)
+        rows.append((f"档位 {tier.index} 粗 {tier.coarse_height}×{tier.coarse_width}", original, coarse, whole))
+        print(f"档位 {tier.index}：粗图 {tier.coarse_height}×{tier.coarse_width}，细化 {len(refined)} 块", flush=True)
+
+    columns = 3
+    canvas = Image.new("RGBA", (CELL * columns, (CELL + LABEL) * len(rows)), (28, 28, 32, 255))
+    draw = ImageDraw.Draw(canvas)
+    for row, (label, original, coarse, whole) in enumerate(rows):
+        top = row * (CELL + LABEL)
+        draw.text((4, top + 6), label, fill=(235, 235, 235, 255))
+        for column, grid in enumerate((original, coarse, whole)):
+            scale = max(1, CELL // max(grid.shape))
+            rgba = grid_to_rgba(grid, palette, scale=scale)
+            image = Image.fromarray(rgba, mode="RGBA")
+            canvas.alpha_composite(image, (column * CELL, top + LABEL))
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(args.output)
+    print(f"已写出 {args.output}")
+
+
+if __name__ == "__main__":
+    main()

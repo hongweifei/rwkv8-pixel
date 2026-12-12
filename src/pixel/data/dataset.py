@@ -238,8 +238,13 @@ class LengthBucketSampler(Sampler[list[int]]):
         return batches
 
     def __len__(self) -> int:
-        # 批数与样本长度分布有关，按一次遍历的实际结果给出
-        return len(self._batches(np.arange(len(self.lengths)), np.random.default_rng(self.seed)))
+        """批数与样本长度分布有关，按一次遍历的实际结果给出。
+
+        必须与 ``__iter__`` 走同一条路径：切批前先按长度排序。按原始下标顺序估算会
+        得到不同的批数，训练轮的进度条与学习率调度都会与实际步数脱节。
+        """
+        order = np.argsort(self.lengths, kind="stable")
+        return len(self._batches(order, np.random.default_rng(self.seed)))
 
     def __iter__(self):
         generator = np.random.default_rng(self.seed)
