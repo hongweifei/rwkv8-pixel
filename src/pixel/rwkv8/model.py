@@ -149,9 +149,9 @@ class PixelLM(nn.Module):
         收紧可选范围；两者可同时给出，掩码取交。
         状态只前进一次，逐 token 的代价与已有长度无关；同批样本共享前缀长度。
 
-        采样在概率最高的 ``sample_rows`` 个候选上做：词表里 1,024 个调色板下标
-        与 16 个长度挤在一起，逐个 CPU 传一整个词表的概率是这块核显上最贵的
-        单步开销之一，截断到 32 个候选后 softmax 与多项式抽样都便宜一个量级。
+        采样在概率最高的 ``sample_rows`` 个候选上做：每次抽样都要把概率传到 CPU，
+        逐词表传一次是单步开销的大头，截断到几十个候选后 softmax 与多项式抽样
+        都便宜一个量级。调用方用 ``top_k`` 控制这个截断宽度。
         """
         stop = set(stop_tokens) if stop_tokens is not None else {self.eos_target}
         self.eval()

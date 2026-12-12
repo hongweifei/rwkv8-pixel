@@ -237,6 +237,7 @@ def sample_codes(
             top_k=top_k,
             generator=generator,
             stop_tokens={layout.img_end},
+            sample_rows=top_k,
             allowed_tokens=mask,
             token_filter=grammar.allow if grammar is not None else None,
         )

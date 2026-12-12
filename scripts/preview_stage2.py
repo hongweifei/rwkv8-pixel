@@ -56,6 +56,12 @@ def main() -> None:
     parser.add_argument("--stage2", type=Path, default=Path("out/stage2/best.pt"))
     parser.add_argument("--count", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--coarse-source",
+        choices=("generated", "truth"),
+        default="generated",
+        help="阶段二的条件取阶段一生成的结果还是数据里的真值",
+    )
     parser.add_argument("--block-batch", type=int, default=64)
     parser.add_argument(
         "--colour-radius",
@@ -88,6 +94,11 @@ def main() -> None:
         )
         prefix = sequence[: stop + 1]
 
+        # 真值粗图直接取自数据，用于对照「条件分布是否是块间跳变的成因」
+        truth = decode(
+            sequence[stop + 1 :].tolist(), layout, tier.coarse_height, tier.coarse_width
+        )
+
         # 阶段一：条件段已知，直接续写粗网格
         generated = sample_codes(
             coarse_model,
@@ -95,13 +106,17 @@ def main() -> None:
             device,
             temperature=0.9,
             top_k=64,
-            max_tokens=prefix.size * 4,
+            max_tokens=4 * tier.coarse_height * tier.coarse_width,
             use_amp=True,
             generator=torch.Generator().manual_seed(args.seed),
             height=[tier.coarse_height],
             width=[tier.coarse_width],
         )
-        coarse = decode(generated[0], layout, tier.coarse_height, tier.coarse_width)
+        coarse = (
+            decode(generated[0], layout, tier.coarse_height, tier.coarse_width)
+            if args.coarse_source == "generated"
+            else truth
+        )
 
         # 阶段二：每块配上它在粗图上的区域，成批细化
         block = min(tier.block, tier.height, tier.width)
@@ -150,7 +165,7 @@ def main() -> None:
                 device,
                 temperature=0.9,
                 top_k=64,
-                max_tokens=width * 6,
+                max_tokens=6 * block * block,
                 use_amp=True,
                 generator=torch.Generator().manual_seed(args.seed),
                 colour_ids=None if any(item is None for item in candidates) else candidates,
@@ -168,9 +183,7 @@ def main() -> None:
                     )
                 )
 
-        original = decode(
-            sequence[stop + 1 :].tolist(), layout, tier.coarse_height, tier.coarse_width
-        )
+        original = truth
         whole = assemble(tier.height, tier.width, refined)
         rows.append(
             (
