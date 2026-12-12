@@ -94,17 +94,51 @@ class RowGrammar:
         self.remaining = list(self.widths)
         self.phase = ["width"] * len(self.widths)
         self.seen = [0] * len(self.widths)
+        # 每种阶段的可选集都是固定的，预先叠成一张表，逐步只做一次按行查表。
+        # 每步重新分配整张掩码是生成耗时的大头
+        self._table, self._keys = self._build_table(layout)
+
+    @staticmethod
+    def _build_table(layout: TokenLayout) -> tuple[torch.Tensor, dict[tuple, int]]:
+        """把各阶段的可选集叠成 (阶段数, 词表) 的布尔表，并给出阶段到行号的映射。"""
+        entries: list[list[int]] = [list(range(layout.n_color))]
+        keys: dict[tuple, int] = {("colour", 0): 0}
+        for width in range(1, layout.max_run + 1):
+            keys[("width", width)] = len(entries)
+            entries.append([layout.width_id(width)])
+        for remaining in range(1, layout.max_run + 1):
+            keys[("length", remaining)] = len(entries)
+            entries.append([layout.n_color + length - 1 for length in range(1, remaining + 1)])
+        keys[("row_end", 0)] = len(entries)
+        entries.append([layout.row_end])
+        keys[("img_end", 0)] = len(entries)
+        entries.append([layout.img_end])
+
+        table = torch.zeros(len(entries), layout.vocab_size, dtype=torch.bool)
+        for index, allowed in enumerate(entries):
+            table[index, allowed] = True
+        return table, keys
 
     def allow(self, codes: list[list[int]], step: int) -> torch.Tensor:
         """返回 (batch, 词表) 的可选掩码。``step`` 由采样循环给出，状态自持不依赖它。"""
         del step
-        layout = self.layout
-        mask = torch.zeros(len(codes), layout.vocab_size, dtype=torch.bool)
-
+        picks = torch.empty(len(codes), dtype=torch.long)
         for row, sequence in enumerate(codes):
             self._advance(row, sequence)
-            mask[row, self._allowed(row)] = True
-        return mask.to(self.device)
+            picks[row] = self._key(row)
+        return self._table[picks].to(self.device)
+
+    def _key(self, row: int) -> int:
+        phase = self.phase[row]
+        if phase == "width":
+            return self._keys[("width", self.widths[row])]
+        if phase == "colour":
+            return self._keys[("colour", 0)]
+        if phase == "length":
+            return self._keys[("length", max(1, min(self.remaining[row], self.layout.max_run)))]
+        if phase == "row_end":
+            return self._keys[("row_end", 0)]
+        return self._keys[("img_end", 0)]
 
     def _advance(self, row: int, sequence: list[int]) -> None:
         """把该行新出现的 token 吃掉，推进状态。"""
@@ -130,20 +164,6 @@ class RowGrammar:
             elif phase == "stop":
                 self.phase[row] = "done"
 
-    def _allowed(self, row: int) -> list[int]:
-        layout = self.layout
-        phase = self.phase[row]
-        if phase == "width":
-            return [layout.width_id(self.widths[row])]
-        if phase == "colour":
-            return list(range(layout.n_color))
-        if phase == "length":
-            longest = max(1, min(self.remaining[row], layout.max_run))
-            return [layout.n_color + length - 1 for length in range(1, longest + 1)]
-        if phase == "row_end":
-            return [layout.row_end]
-        return [layout.img_end]
-
 
 @torch.no_grad()
 def sample_codes(
@@ -165,12 +185,14 @@ def sample_codes(
     自行决定。两个参数按批内顺序逐条给出。
     """
     layout = model.cfg.layout
-    mask = image_mask(layout, device)
     grammar = (
         RowGrammar(layout, height, width, device)
         if height is not None and width is not None
         else None
     )
+    # 有语法约束时静态掩码是多余的：各阶段的可选集已经限定了词类，
+    # 再叠一层只会多一次整表掩码
+    mask = None if grammar is not None else image_mask(layout, device)
     with maybe_autocast(device, use_amp):
         return model.generate_batch(
             prefix,

@@ -68,7 +68,7 @@ def main() -> None:
     # 单 token 前向本身的成本，用于判断瓶颈在模型还是过滤
     states = model.init_state(args.count, device, model.head.weight.dtype)
     column = torch.full((args.count, 1), 5, dtype=torch.long, device=device)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
         for _ in range(10):
             model.step(column, states)
         torch.cuda.synchronize()

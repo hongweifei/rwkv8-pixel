@@ -35,6 +35,7 @@ from pixel.twostage import (  # noqa: E402
 
 CELL = 192
 LABEL = 26
+HEADER = 20
 
 
 def decode(sequence, layout, height: int, width: int) -> np.ndarray:
@@ -71,7 +72,13 @@ def main() -> None:
         sequence = dataset.sequence(int(index))
         tier = TIERS[int(sequence[1]) - layout.grid_start]
         stop = int(np.flatnonzero(sequence == layout.img_start)[-1])
-        condition = Condition(words=[int(value) for value in sequence[2:stop] if value >= layout.tag_start])
+        condition = Condition(
+            words=[
+                int(value) - layout.tag_start
+                for value in sequence[2:stop]
+                if value >= layout.tag_start
+            ]
+        )
         prefix = sequence[: stop + 1]
 
         # 阶段一：条件段已知，直接续写粗网格
@@ -113,7 +120,13 @@ def main() -> None:
                         layout, condition, encode_grid(layout, item.coarse)
                     )
                 )
-                sizes.append(item.coarse.shape)
+                # 目标是一整块细图，尺寸取块边长而非粗图区域
+                sizes.append(
+                    (
+                        min(block, tier.height - item.origin[0]),
+                        min(block, tier.width - item.origin[1]),
+                    )
+                )
             width = max(len(item) for item in prefixes)
             batch = torch.full((len(prefixes), width), layout.pad, dtype=torch.long)
             for row, item in enumerate(prefixes):
@@ -145,20 +158,36 @@ def main() -> None:
             sequence[stop + 1 :].tolist(), layout, tier.coarse_height, tier.coarse_width
         )
         whole = assemble(tier.height, tier.width, refined)
-        rows.append((f"档位 {tier.index} 粗 {tier.coarse_height}×{tier.coarse_width}", original, coarse, whole))
-        print(f"档位 {tier.index}：粗图 {tier.coarse_height}×{tier.coarse_width}，细化 {len(refined)} 块", flush=True)
+        rows.append(
+            (
+                f"tier {tier.index}  coarse {tier.coarse_height}x{tier.coarse_width}  fine {tier.height}x{tier.width}",
+                original,
+                coarse,
+                whole,
+            )
+        )
+        print(
+            f"档位 {tier.index}：粗图 {tier.coarse_height}×{tier.coarse_width}，细化 {len(refined)} 块",
+            flush=True,
+        )
 
-    columns = 3
-    canvas = Image.new("RGBA", (CELL * columns, (CELL + LABEL) * len(rows)), (28, 28, 32, 255))
+    canvas = Image.new(
+        "RGBA", (CELL * 3, HEADER + (CELL + LABEL) * len(rows)), (28, 28, 32, 255)
+    )
     draw = ImageDraw.Draw(canvas)
+    # 默认位图字体不含中文字形，标签用英文
+    headers = ("reference coarse", "generated coarse", "two-stage fine")
+    for column, text in enumerate(headers):
+        draw.text((column * CELL + 4, 4), text, fill=(180, 180, 190, 255))
     for row, (label, original, coarse, whole) in enumerate(rows):
-        top = row * (CELL + LABEL)
+        top = HEADER + row * (CELL + LABEL)
         draw.text((4, top + 6), label, fill=(235, 235, 235, 255))
         for column, grid in enumerate((original, coarse, whole)):
-            scale = max(1, CELL // max(grid.shape))
-            rgba = grid_to_rgba(grid, palette, scale=scale)
-            image = Image.fromarray(rgba, mode="RGBA")
-            canvas.alpha_composite(image, (column * CELL, top + LABEL))
+            # 粗网格放大四倍后与细图同尺寸，三列才能直接对照
+            shown = np.repeat(np.repeat(grid, 4, axis=0), 4, axis=1)
+            scale = max(1, CELL // max(shown.shape))
+            rgba = grid_to_rgba(shown, palette, scale=scale)
+            canvas.alpha_composite(Image.fromarray(rgba, mode="RGBA"), (column * CELL, top + LABEL))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(args.output)
     print(f"已写出 {args.output}")
