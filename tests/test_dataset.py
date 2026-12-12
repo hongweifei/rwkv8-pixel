@@ -218,3 +218,77 @@ def test_collate_keeps_loss_out_of_padding(tmp_path: Path) -> None:
     out = collate(batch, dataset.layout.pad, multiple=128)
     assert out["loss_mask"][:, longest:].sum() == 0
     assert torch.all(out["targets"][:, longest:] == -100)
+
+
+def _write_predicted(root: Path, groups: int, segments: list[list[int]]) -> None:
+    """把预测粗图写到阶段二目录，格式与 predict_coarse.py 一致。"""
+    from pixel.tokens import TokenLayout
+    from pixel.twostage import encode_grid
+
+    layout = TokenLayout(n_color=N_COLOR, n_tag=VOCAB, max_run=MAX_RUN, n_grid=3)
+    directory = root / "stage2"
+    directory.mkdir(parents=True, exist_ok=True)
+    encoded = [np.asarray(encode_grid(layout, np.asarray(grid, dtype=np.int64)), dtype=np.int32) for grid in segments]
+    offsets = np.zeros(len(encoded) + 1, dtype=np.int64)
+    np.cumsum([len(item) for item in encoded], out=offsets[1:])
+    np.save(directory / "predicted.npy", np.concatenate(encoded))
+    np.save(directory / "predicted-offsets.npy", offsets)
+    (directory / "predicted.json").write_text(json.dumps({"groups": groups, "count": len(encoded)}), encoding="utf-8")
+
+
+def test_coarse_mix_replaces_condition_for_selected_samples(tmp_path) -> None:
+    """被选中的样本，粗图段换成预测内容；其余样本保持原样。"""
+    root = _make_dataset(tmp_path, samples=4, stage=2)
+    # 每组两条样本，共两组，预测粗图全填 3
+    _write_predicted(root, groups=2, segments=[[[3] * 16 for _ in range(16)] for _ in range(2)])
+
+    from pixel.runs import parse_rows
+
+    plain = TokenDataset(root, stage=2)
+    mixed = TokenDataset(root, stage=2, coarse_mix=1.0)
+    layout = plain.layout
+
+    for index in range(len(plain)):
+        original = plain.sequence(index)
+        replaced = mixed.sequence(index)
+        begin = int(np.flatnonzero(original == layout.coarse_start)[0])
+        end = int(np.flatnonzero(original == layout.coarse_end)[0])
+        # 前缀不变；后缀按各自的分界点对齐后比较
+        np.testing.assert_array_equal(original[: begin + 1], replaced[: begin + 1])
+        moved = int(np.flatnonzero(replaced == layout.coarse_end)[0])
+        np.testing.assert_array_equal(original[end:], replaced[moved:])
+        # 粗图段解出来全是 3
+        segment = replaced[begin + 1 : moved]
+        rows = parse_rows(segment.tolist(), layout.n_color, layout.max_run, layout.width_start)
+        colours = {colour for row in rows for colour, _ in row.runs}
+        assert colours == {3}, f"第 {index} 条的条件没有被替换"
+
+
+def test_coarse_mix_zero_keeps_every_sample(tmp_path) -> None:
+    root = _make_dataset(tmp_path, samples=4, stage=2)
+    _write_predicted(root, groups=2, segments=[[[3] * 16 for _ in range(16)] for _ in range(2)])
+    plain = TokenDataset(root, stage=2)
+    mixed = TokenDataset(root, stage=2, coarse_mix=0.0)
+    for index in range(len(plain)):
+        np.testing.assert_array_equal(plain.sequence(index), mixed.sequence(index))
+
+
+def test_coarse_mix_requires_prediction_file(tmp_path) -> None:
+    """要求混入预测却没有预测文件时直接报错，不静默退回真值。"""
+    root = _make_dataset(tmp_path, samples=2, stage=2)
+    try:
+        TokenDataset(root, stage=2, coarse_mix=0.5)
+    except FileNotFoundError as error:
+        assert "predict_coarse" in str(error)
+    else:
+        raise AssertionError("缺少预测文件时应直接报错")
+
+
+def test_coarse_mix_selection_is_stable_across_runs(tmp_path) -> None:
+    """同一份数据两次构造，挑中的样本一致。"""
+    root = _make_dataset(tmp_path, samples=6, stage=2)
+    _write_predicted(root, groups=2, segments=[[[3] * 16 for _ in range(16)] for _ in range(3)])
+    first = TokenDataset(root, stage=2, coarse_mix=0.5)
+    second = TokenDataset(root, stage=2, coarse_mix=0.5)
+    for index in range(len(first)):
+        np.testing.assert_array_equal(first.sequence(index), second.sequence(index))

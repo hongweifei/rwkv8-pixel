@@ -43,7 +43,12 @@ class TokenDataset(Dataset):
     """
 
     def __init__(
-        self, root: Path, stage: int = 1, indices: np.ndarray | None = None, rosa: bool = False
+        self,
+        root: Path,
+        stage: int = 1,
+        indices: np.ndarray | None = None,
+        rosa: bool = False,
+        coarse_mix: float = 0.0,
     ) -> None:
         self.root = Path(root)
         self.stage = stage
@@ -56,6 +61,12 @@ class TokenDataset(Dataset):
         self.indices = np.arange(len(self.offsets) - 1) if indices is None else np.asarray(indices)
         self.lengths = np.diff(self.offsets)
         self._rosa_cache: dict[int, torch.Tensor] = {}
+        self.coarse_mix = coarse_mix
+        self._predicted = _PredictedCoarse.load(self.directory) if coarse_mix > 0 else None
+        if coarse_mix > 0 and self._predicted is None:
+            raise FileNotFoundError(
+                f"{self.directory} 下没有预测粗图，先用 scripts/predict_coarse.py 生成"
+            )
 
     def __len__(self) -> int:
         return len(self.indices)
@@ -67,7 +78,35 @@ class TokenDataset(Dataset):
     def sequence(self, index: int) -> np.ndarray:
         real = int(self.indices[index])
         start, stop = int(self.offsets[real]), int(self.offsets[real + 1])
-        return self.tokens[start:stop]
+        sequence = self.tokens[start:stop]
+        if self._predicted is not None and self._use_predicted(real):
+            sequence = self._splice(sequence, real)
+        return sequence
+
+    def _use_predicted(self, real: int) -> bool:
+        """按固定的比例挑出一部分样本改用预测粗图。
+
+        选择由样本下标决定，同一份数据每次运行挑中的样本一致，
+        训练与验证的可比性因此不受影响。
+        """
+        group = self._predicted.groups
+        source = real // group
+        if source >= self._predicted.count:
+            return False
+        return bool(np.random.default_rng(source).random() < self.coarse_mix)
+
+    def _splice(self, sequence: np.ndarray, real: int) -> np.ndarray:
+        """把粗图段换成模型自己的预测。
+
+        自由生成时粗图来自模型而非真值，误差会沿着条件段传下去。按比例混入预测
+        粗图，模型才能学会在不完美的条件下细化。
+        """
+        layout = self.layout
+        begin = int(np.flatnonzero(sequence == layout.coarse_start)[0])
+        end = int(np.flatnonzero(sequence == layout.coarse_end)[0])
+        source = real // self._predicted.groups
+        predicted = self._predicted.segment(source)
+        return np.concatenate([sequence[: begin + 1], predicted, sequence[end:]])
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
         sequence = self.sequence(index)
@@ -107,6 +146,37 @@ class TokenDataset(Dataset):
                 self._rosa_cache.clear()
             self._rosa_cache[index] = cached
         return cached
+
+
+class _PredictedCoarse:
+    """阶段一给出的粗图预测，按阶段一样本分段存放。
+
+    阶段二每个（图像，档位）产出若干细块样本，同一组的条件完全相同，
+    因此按阶段一的下标存放即可，组内共用一份。
+    """
+
+    def __init__(self, tokens: np.ndarray, offsets: np.ndarray, groups: int) -> None:
+        self.tokens = tokens
+        self.offsets = offsets
+        self.groups = groups
+
+    @property
+    def count(self) -> int:
+        return len(self.offsets) - 1
+
+    def segment(self, index: int) -> np.ndarray:
+        start, stop = int(self.offsets[index]), int(self.offsets[index + 1])
+        return self.tokens[start:stop]
+
+    @classmethod
+    def load(cls, directory: Path) -> _PredictedCoarse | None:
+        meta_path = directory / "predicted.json"
+        if not meta_path.exists():
+            return None
+        settings = json.loads(meta_path.read_text(encoding="utf-8"))
+        tokens = np.load(directory / "predicted.npy")
+        offsets = np.load(directory / "predicted-offsets.npy")
+        return cls(tokens, offsets, int(settings["groups"]))
 
 
 class LengthBucketSampler(Sampler[list[int]]):

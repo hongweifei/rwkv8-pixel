@@ -119,7 +119,15 @@ def train(
     val_size = max(1, int(total * config.get("val_ratio", 0.02)))
     val_indices = np.sort(order[:val_size])
     train_indices = np.sort(order[val_size:])
-    train_set = TokenDataset(data_root, stage=stage, indices=train_indices, rosa=config.get("rosa", False))
+    # 只有训练集混入模型自己的粗图预测，验证集始终用真值条件，指标才可比
+    coarse_mix = float(config.get("coarse_mix", 0.0)) if stage == 2 else 0.0
+    train_set = TokenDataset(
+        data_root,
+        stage=stage,
+        indices=train_indices,
+        rosa=config.get("rosa", False),
+        coarse_mix=coarse_mix,
+    )
     val_set = TokenDataset(data_root, stage=stage, indices=val_indices, rosa=config.get("rosa", False))
     lengths = full.lengths
 
