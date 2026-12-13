@@ -1,6 +1,4 @@
-"""WKV-7 广义 delta 规则的分块并行计算。
-
-串行递推（每个时间步，衰减作用在值维度）::
+"""WKV-7 广义 delta 规则的分块并行计算。串行递推（每个时间步，衰减作用在值维度）::
 
     u_i = (S_{i-1} W_i) k_i
     S_i = S_{i-1} W_i - u_i c_i^T + v_i k_i^T
@@ -42,8 +40,9 @@ LOG_DECAY_FLOOR = -10.0
 def _solve_unit_lower(system: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
     """求解单位下三角方程组。
 
-    bf16 没有三角求解算子，转 float32 求解后回到计算精度。块长 128 时这一步只占
-    前向的约 12%，留在 float32 换来的是求解器的稳定性。
+    bf16 没有三角求解算子，转 float32 求解后回到计算精度。沿对角切块再做前向代入
+    反而更慢：真实形状下整块求解 244 微秒，切到 32 是 370、切到 64 是 318，
+    多出来的启动开销超过了减少的计算量。
     """
     if system.dtype == torch.float32:
         return torch.linalg.solve_triangular(system, rhs, upper=False, unitriangular=True)

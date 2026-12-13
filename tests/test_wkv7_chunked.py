@@ -104,3 +104,4 @@ def test_bfloat16_path_is_finite_and_close() -> None:
 
 def test_decay_floor_default_is_ten() -> None:
     assert LOG_DECAY_FLOOR == -10.0
+
