@@ -1,9 +1,9 @@
-data: data/two-stage-100k
+data: data/two-stage-100k-4096
 output: out/stage2
 device: auto
 
 # 阶段二：以粗图为条件，把一个细块细化到细网格。
-# 每张图每个档位取六个细块，共一百八十万条样本，每轮约十亿 token。
+# 每张图每个档位取六个细块，共一百八十万条样本，每轮约九亿 token。
 d_model: 512
 n_layer: 12
 n_head: 8
@@ -20,7 +20,7 @@ compile: false
 
 epochs: 1
 token_budget: 32768
-# 阶段二的样本短，均值约六百 token。每批条数上限设为六十四，一批才刚好填满
+# 阶段二的样本短，均值约五百 token。每批条数上限设为六十四，一批才刚好填满
 # 三万两千 token 的预算；上限取三十二时每批只有约一万九千 token，
 # 算力利用率减半，实测吞吐从 26.8k 掉到 14.3k token 每秒。
 max_batch: 64
