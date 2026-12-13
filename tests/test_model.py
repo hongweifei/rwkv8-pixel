@@ -318,29 +318,3 @@ def test_grad_checkpoint_matches_plain(n_layer: int) -> None:
     for (name, a), (_, b) in zip(plain.named_parameters(), checked.named_parameters()):
         assert torch.allclose(a.grad, b.grad, atol=1e-6), f"{name} 的梯度在梯度检查点下不一致"
 
-
-def test_colour_weight_changes_loss() -> None:
-    """颜色段的损失权重应当影响最终损失。"""
-    layout = _layout()
-    model = _model(layout)
-    torch.manual_seed(0)
-    index = torch.randint(0, layout.n_color, (2, 32))
-    targets = torch.randint(1, layout.n_color, (2, 32))
-    mask = torch.ones((2, 32))
-
-    _, plain = model(index, targets, mask)
-    weights = torch.ones(layout.vocab_size)
-    weights[1] = 20.0
-    weights[2] = 0.1
-    model.token_weight.copy_(weights)
-    _, weighted = model(index, targets, mask)
-
-    assert not torch.isclose(plain, weighted, atol=1e-6)
-
-
-def test_colour_weight_leaves_other_tokens_untouched() -> None:
-    """权重默认为一，结构标记与描述词不受影响。"""
-    layout = _layout()
-    model = _model(layout)
-    weights = model.token_weight.detach()
-    assert torch.allclose(weights, torch.ones(layout.vocab_size))

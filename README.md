@@ -12,7 +12,7 @@
 
 **逐行游程编码**。一行内连续的同色像素压成一个（颜色，长度）对，一行的长度误差不会推移后续所有行的相位，每行以 ROW_END 收尾重新对齐。
 
-**全局调色板**。16,384 个最高频精确色加一段 4 bit 均匀格，合计 20,480 色。实测按精确颜色建频次表时，四千张图就有八百六十九万种颜色，容量从 4,096 提到 16,384 时平均最近邻距离从 6.66 降到 4.51。
+**全局调色板**。3,584 个按频次选取的精确色，接一段每通道 3 位的均匀格共 512 色，合计 4,096 色。均匀格给未命中精确段的颜色一个误差上界：单通道不超过 16，三维不超过 27.7。按数据集的实际用色统计，这套配比的重建平均误差为 0.63，同规模全取频次色则是 4.68。调色板不参与训练，重建误差只来自覆盖度。
 
 **两阶段生成**。整图自回归在 256 网格上单图近两万 token，训练与推理都不可行。改为先出粗网格整图，再逐块细化：
 
@@ -55,6 +55,16 @@ graph LR
 
 损失只从最后一个 IMG_START 起算，条件段与粗图段一律屏蔽。档位标记同时承载分辨率与宽高比，解码端据此确定网格尺寸。
 
+## 约束解码
+
+逐 token 生成网格时，行宽与行数由档位完全确定；让模型自行决定这两项，早期偏差会累积成错位的画面。生成时把格式写成状态机：行宽强制取档位值，游程长度按该行剩余像素收窄，铺满后只允许 ROW_END，行数达到档位高度后只允许 IMG_END。
+
+实测行数相对误差从 1.84 降到 0.00，行宽命中率从 0.561 升到 1.000。
+
+各阶段的可选集固定不变，预先叠成一张表，逐步只做一次按行查表。八张图的生成耗时从 13.82 秒降到 5.37 秒，每张 0.67 秒；约束相对不约束的开销占比从 72% 降到 28%。
+
+阶段二还可以按块限制候选色，把每块的选色收在它粗图颜色附近。实测细像素与所在粗格颜色的距离中位为 2.8，随机取两色为 157.4。
+
 ## 结构
 
 ```text
@@ -90,7 +100,7 @@ uv sync --extra cpu     # 仅 CPU
 ## 整理数据
 
 ```bash
-uv run pixel prepare --source "illustration=data/illustration" --output data/two-stage
+uv run pixel prepare --source "illustration=data/illustration" --output data/two-stage-100k-4096 --limit 100000 --stage-two-blocks 6
 ```
 
 数据下载方式见 [data/README.md](data/README.md)。`illustration`、`amber`、`danbooru` 是内置预设，也可写成 `名字=目录:通配` 自定义。
@@ -104,7 +114,7 @@ uv run pixel train --config configs/stage1-5090.yaml --stage 1
 uv run pixel train --config configs/stage2-5090.yaml --stage 2
 ```
 
-`configs/stage1-5090.yaml` 面向 RTX 5090：12 层 512 维、两亿四千万参数。两份配置都关闭 `torch.compile`：同批次出现十余种形状，编译后每步 32.4 秒，未编译只要 1.44 秒。
+`configs/stage1-5090.yaml` 面向 RTX 5090：12 层 512 维、一亿一千二百万参数，词表八千二百四十九。两份配置都关闭 `torch.compile`：同批次出现十余种形状，编译后每步 32.4 秒，未编译只要 1.44 秒。
 
 块内并行的时间步长取 256。实测每步 1.05 秒、26.8k token 每秒，块长 128 时为 1.44 秒、19.5k，块长 64 时为 1.88 秒、15.0k，峰值显存都是 13.3 GiB。
 
@@ -138,16 +148,24 @@ uv run pixel reconstruct --config configs/stage1-5090.yaml --count 8
 | 脚本 | 测什么 |
 | --- | --- |
 | `bench_convert.py` | 像素化的保真度与耗时 |
+| `bench_convert_colors.py` | 像素化的色数设置 |
 | `bench_palette_capacity.py` | 调色板容量与最近邻距离 |
+| `diag_palette_size.py` | 调色板规模与重建误差 |
 | `bench_block_real.py` | 真实语料下的块边长与序列长度 |
+| `bench_block_length.py` | 块边长与每块 token 数 |
 | `bench_sequence.py` | 长序列的吞吐与显存 |
 | `bench_config.py` | 编译开关、梯度检查点、分块长度对吞吐的影响 |
+| `bench_grammar.py` | 按阶段查表的掩码构造开销 |
+| `bench_sample.py` | 生成耗时在模型前向与约束解码上的分布 |
 | `check_data_quality.py` | 各档位样本分布与三形态对照 |
 | `verify_data_chain.py` | 从原图重算像素化结果，与已保存的 token 逐像素比对 |
 | `diag_accuracy.py` | 教师强制下按 token 类别的准确率 |
+| `diag_coarse_error.py` | 阶段一粗图与真值的色距 |
 | `diag_generation.py` | 自由生成的尺寸与结构偏差 |
 | `diag_prompt.py` | 同一档位下多提示词的生成对照 |
-| `preview_stage1.py` | 从权重生成预览 |
+| `predict_coarse.py` | 用阶段一权重产出粗图预测，供阶段二按不完美条件训练 |
+| `preview_stage1.py` | 从权重生成阶段一预览 |
+| `preview_stage2.py` | 两阶段整图对照：原图、生成粗图、细化结果 |
 
 ## 测试
 

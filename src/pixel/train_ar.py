@@ -198,16 +198,6 @@ def train(
             start_epoch = state["epoch"] + 1
         del state
 
-    # 颜色权重按稀有度调整损失份额：损失按 token 平均时，大面积背景色占住
-    # 绝大多数 token，小面积主体会被整片抹成背景
-    weight_path = config.get("colour_weight")
-    if weight_path:
-        values = np.load(Path(weight_path))
-        buffer = np.ones(full.layout.vocab_size, dtype=np.float32)
-        buffer[: len(values)] = values
-        model.token_weight.copy_(torch.from_numpy(buffer))
-        print(f"颜色权重取自 {weight_path}，取值范围 {values.min():.3f}…{values.max():.3f}")
-
     # torch.compile 只在 CUDA 上开：实测同一配置 16.3k → 52.3k tok/s。
     # ROCm 侧的 bf16 三角求解会退回通用求解器，编译直接失败，因此按后端判断。
     # 参数量要在包装前统计，OptimizedModule 走不通自定义方法
