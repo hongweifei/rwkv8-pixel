@@ -43,6 +43,9 @@ class PixelLM(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.emb = nn.Embedding(cfg.layout.vocab_size, cfg.d_model)
+        # 逐 token 的损失权重，默认全一。训练时按颜色稀有度填入颜色段，
+        # 以抵消大面积背景色占住多数 token 带来的偏置
+        self.register_buffer("token_weight", torch.ones(cfg.layout.vocab_size), persistent=False)
         # 输出头比隐藏维宽：图像段要在这段词表上做 1024 类的选择，加宽投影能在
         # 不增加主干深度的前提下提高这一段的判别力，代价只有 head_dim×d_model 的参数
         self.head = nn.Linear(cfg.d_model, cfg.head_dim, bias=False)
@@ -94,8 +97,15 @@ class PixelLM(nn.Module):
         if loss_mask is not None:
             # 长度码降权：游程编码下一条长度很长的游程只占两个 token，
             # 却覆盖几十个像素，不降权时模型会倾向用少数大游程铺满整行，
-            # 输出退化为大块单色。真实数据的单色行只占百分之一上下
-            weights = loss_mask * self._length_weight(targets)
+            # 输出退化为大块单色。真实数据的单色行只占百分之一上下。
+            #
+            # token_weight 是逐 token 的损失权重，默认全一。按颜色稀有度填入后，
+            # 高频色在损失里的份额下降，稀有色的份额上升，用于调整画面的色彩分布
+            weights = (
+                loss_mask
+                * self._length_weight(targets)
+                * self.token_weight[targets.clamp(min=0)]
+            )
             denom = weights.sum().clamp(min=1)
             loss = (loss * weights).sum() / denom
         else:
