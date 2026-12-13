@@ -12,6 +12,10 @@ from ..tokens import TokenLayout
 from .block import RWKV8Block
 from .rosa import EmbedROSA, ROSAState, rosa_batch
 
+# 计算损失时一次处理多少个 token。整批一次算完的显存峰值集中在交叉熵对
+# logits 的上转上，按块累加把这块峰值摊平，结果与整批计算一致
+LOSS_CHUNK = 4096
+
 
 @dataclass(frozen=True)
 class ModelConfig:
@@ -85,22 +89,30 @@ class PixelLM(nn.Module):
         if targets is None:
             return logits
 
-        loss = F.cross_entropy(
-            logits.reshape(-1, logits.shape[-1]),
-            targets.reshape(-1),
-            ignore_index=-100,
-            reduction="none",
-        ).view(targets.shape)
+        # 逐 token 的交叉熵按 token 分块累加。整批一次算完好比把全部位置抬到
+        # float32：一万六千个 token 配八千个类别就要五百多兆，显存峰值集中在这里
+        rows = logits.reshape(-1, logits.shape[-1])
+        flat_targets = targets.reshape(-1)
         if loss_mask is not None:
-            # 长度码降权：游程编码下一条长度很长的游程只占两个 token，
+            # 长度码降权：游程编码下一条游程长度很长的游程只占两个 token，
             # 却覆盖几十个像素，不降权时模型会倾向用少数大游程铺满整行，
             # 输出退化为大块单色。真实数据的单色行只占百分之一上下。
-            weights = loss_mask * self._length_weight(targets)
+            weights = (loss_mask * self._length_weight(targets)).reshape(-1)
             denom = weights.sum().clamp(min=1)
-            loss = (loss * weights).sum() / denom
         else:
-            loss = loss.sum() / (targets != -100).sum().clamp(min=1)
-        return logits, loss
+            weights = (targets != -100).reshape(-1).to(rows.dtype)
+            denom = weights.sum().clamp(min=1)
+
+        loss = rows.new_zeros(())
+        for start in range(0, rows.shape[0], LOSS_CHUNK):
+            piece = F.cross_entropy(
+                rows[start : start + LOSS_CHUNK],
+                flat_targets[start : start + LOSS_CHUNK],
+                ignore_index=-100,
+                reduction="none",
+            )
+            loss = loss + (piece * weights[start : start + LOSS_CHUNK]).sum()
+        return logits, loss / denom
 
     def _length_weight(self, targets: torch.Tensor) -> torch.Tensor:
         """长度码的损失权重，其余 token 为一。

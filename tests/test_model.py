@@ -318,3 +318,34 @@ def test_grad_checkpoint_matches_plain(n_layer: int) -> None:
     for (name, a), (_, b) in zip(plain.named_parameters(), checked.named_parameters()):
         assert torch.allclose(a.grad, b.grad, atol=1e-6), f"{name} 的梯度在梯度检查点下不一致"
 
+
+
+def test_chunked_loss_matches_whole_batch() -> None:
+    """按 token 分块累加的损失与整批计算一致。
+
+    分块只是为了压平显存峰值，数学上必须与整批一致。
+    """
+    import torch.nn.functional as F
+
+    from pixel.rwkv8.model import LOSS_CHUNK
+
+    layout = _layout()
+    model = _model(layout)
+    torch.manual_seed(1)
+    # 样本数要超过单块长度，才能覆盖到分块累加
+    index = torch.randint(0, layout.n_color, (2, 3000))
+    targets = torch.randint(1, layout.n_color, (2, 3000))
+    mask = torch.ones((2, 3000))
+    mask[:, :10] = 0
+    targets[:, :10] = -100
+
+    logits, chunked = model(index, targets, mask)
+
+    rows = logits.reshape(-1, logits.shape[-1])
+    flat = targets.reshape(-1)
+    weights = mask.reshape(-1)
+    piece = F.cross_entropy(rows, flat, ignore_index=-100, reduction="none")
+    reference = (piece * weights).sum() / weights.sum().clamp(min=1)
+
+    assert torch.isclose(chunked, reference, atol=1e-5)
+    assert LOSS_CHUNK < index.numel()

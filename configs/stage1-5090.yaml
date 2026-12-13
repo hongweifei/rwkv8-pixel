@@ -16,8 +16,10 @@ head_dim: 768
 # 512 与 256 持平，取 256。
 chunk: 256
 
-# 梯度检查点。关掉后同样的批大小直接显存不足，因此保持开启。
-grad_checkpoint: true
+# 梯度检查点。关掉之后每步少跑一整遍前向：同样的 16,640 token 下从 19.4k 提到
+# 27.3k token 每秒，快 1.41 倍。词表缩到四千色后显存也降下来了，峰值从 16.5 GB
+# 降到 10 GB 出头，因此不再需要它。批再大一档（25,600 token）会超出显存。
+grad_checkpoint: false
 deepembed: true
 rosa: true
 
@@ -26,14 +28,14 @@ rosa: true
 compile: false
 
 # 三十万条样本，每轮约四亿 token。
-# 按 token 预算出批：每批约三万两千 token，短样本给大批、长样本给小批。
+# 按 token 预算出批：短样本给大批、长样本给小批，固定样本数会让短样本吃不满算力。
 # 实测序列一千、批四只有 14.0k tok/s，批十六到 34.9k，批三十二到 36.6k；
-# 固定样本数会让短样本吃不满算力。补齐到 128 的整数倍而非少数固定档，
-# 补齐浪费从 1.28 倍降到 1.04 倍。
+# 补齐到 128 的整数倍而非少数固定档，补齐浪费从 1.28 倍降到 1.04 倍。
+# 单批取一万六千 token，累积四步得到六万四千的有效批。
 epochs: 6
-token_budget: 32768
+token_budget: 16384
 max_batch: 32
-accumulate: 2
+accumulate: 4
 lr: 0.0006
 weight_decay: 0.01
 warmup_ratio: 0.03

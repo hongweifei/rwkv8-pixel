@@ -13,6 +13,8 @@ head_dim: 768
 # 与阶段一同值：实测块长 256 每步 1.05 秒、26.8k token 每秒，
 # 块长 128 为 1.44 秒、19.5k。分块只改变时间混合的切分方式，不影响结果。
 chunk: 256
+# 阶段二保留梯度检查点。关掉后一万六千 token 的单批就超出显存，只有降到八千
+# 才跑得起来，而那个批量下一批填不满算力，实测吞吐跌到 6.6k token 每秒。
 grad_checkpoint: true
 deepembed: true
 rosa: true
@@ -21,8 +23,7 @@ compile: false
 epochs: 1
 token_budget: 32768
 # 阶段二的样本短，均值约五百 token。每批条数上限设为六十四，一批才刚好填满
-# 三万两千 token 的预算；上限取三十二时每批只有约一万九千 token，
-# 算力利用率减半，实测吞吐从 26.8k 掉到 14.3k token 每秒。
+# token 预算；上限取三十二时算力利用率减半，实测吞吐从 26.8k 掉到 14.3k。
 max_batch: 64
 accumulate: 2
 
