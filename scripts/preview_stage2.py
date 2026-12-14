@@ -66,7 +66,7 @@ def main() -> None:
     parser.add_argument(
         "--colour-radius",
         type=float,
-        default=64.0,
+        default=0.0,
         help="候选色限制在粗图颜色的多少距离内，取 0 表示不限制",
     )
     parser.add_argument("--output", type=Path, default=Path("scratch/preview-both-stages.png"))
