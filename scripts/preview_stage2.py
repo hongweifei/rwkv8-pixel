@@ -210,11 +210,13 @@ def main() -> None:
         top = HEADER + row * (CELL + LABEL)
         draw.text((4, top + 6), label, fill=(235, 235, 235, 255))
         for column, grid in enumerate((original, coarse, whole)):
-            # 粗网格放大四倍后与细图同尺寸，三列才能直接对照
-            shown = np.repeat(np.repeat(grid, 4, axis=0), 4, axis=1)
-            scale = max(1, CELL // max(shown.shape))
-            rgba = grid_to_rgba(shown, palette, scale=scale)
-            canvas.alpha_composite(Image.fromarray(rgba, mode="RGBA"), (column * CELL, top + LABEL))
+            # 先在原分辨率上还原，再按比例缩到格子里。整数倍放大后取整除会把
+            # 尺寸算成零，画面只剩左上角一小块
+            rgba = Image.fromarray(grid_to_rgba(grid, palette, scale=1), mode="RGBA")
+            factor = min(CELL / rgba.width, CELL / rgba.height)
+            size = (max(1, round(rgba.width * factor)), max(1, round(rgba.height * factor)))
+            rgba = rgba.resize(size, Image.NEAREST)
+            canvas.alpha_composite(rgba, (column * CELL, top + LABEL))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(args.output)
     print(f"已写出 {args.output}")
