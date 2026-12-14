@@ -308,3 +308,59 @@ def test_sampler_length_matches_iteration() -> None:
     )
     assert len(sampler) == len(list(iter(sampler)))
     assert sum(len(batch) for batch in sampler) == len(lengths)
+
+
+def test_predicted_coarse_keeps_index_alignment(tmp_path) -> None:
+    """预测按阶段一下标存放，中间留空不应让后续样本错位。
+
+    预测只在训练集上进行，跳过的验证样本会留下空段；若按压缩后的顺序存，
+    后面的样本会拿到别的图的条件。
+    """
+    root = _make_dataset(tmp_path, samples=6, stage=2)
+    from pixel.tokens import TokenLayout
+    from pixel.twostage import encode_grid
+
+    layout = TokenLayout(n_color=N_COLOR, n_tag=VOCAB, max_run=MAX_RUN, n_grid=3)
+    directory = root / "stage2"
+    # 组 0 与组 2 有预测，组 1 留空
+    filled = {0: 3, 2: 5}
+    pieces = [
+        np.asarray(encode_grid(layout, np.full((16, 16), colour, dtype=np.int64)), dtype=np.int32)
+        for colour in filled.values()
+    ]
+    slots = 3
+    offsets = np.zeros(slots + 1, dtype=np.int64)
+    cursor = 0
+    for index in range(slots):
+        piece = filled.get(index)
+        if piece is not None:
+            cursor += len(next(iter(pieces)))
+        offsets[index + 1] = cursor
+    np.save(directory / "predicted.npy", np.concatenate(pieces))
+    np.save(directory / "predicted-offsets.npy", offsets)
+    (directory / "predicted.json").write_text(
+        json.dumps({"groups": 2, "count": slots, "predicted": len(filled)}), encoding="utf-8"
+    )
+
+    from pixel.runs import parse_rows
+
+    mixed = TokenDataset(root, stage=2, coarse_mix=1.0)
+    plain = TokenDataset(root, stage=2)
+    assert mixed._predicted is not None
+    assert mixed._predicted.length(0) > 0
+    assert mixed._predicted.length(1) == 0
+    assert mixed._predicted.length(2) > 0
+
+    for index in range(len(plain)):
+        group = int(plain.indices[index]) // 2
+        replaced = mixed.sequence(index)
+        begin = int(np.flatnonzero(replaced == layout.coarse_start)[0]) + 1
+        stop = int(np.flatnonzero(replaced == layout.coarse_end)[0])
+        rows = parse_rows(
+            replaced[begin:stop].tolist(), layout.n_color, layout.max_run, layout.width_start
+        )
+        colours = {colour for row in rows for colour, _ in row.runs}
+        if group in filled:
+            assert colours == {filled[group]}, f"第 {index} 条没有拿到自己那一组的预测"
+        else:
+            assert colours != {3} and colours != {5}, f"第 {index} 条不属于有预测的组"

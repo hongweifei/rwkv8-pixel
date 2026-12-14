@@ -46,7 +46,7 @@ def main() -> None:
     groups = len(TokenDataset(args.data, stage=2)) // len(stage_one)
     print(f"阶段一 {len(stage_one):,} 条，阶段二每组 {groups} 条，预测其中 {len(indices):,} 条")
 
-    segments: list[np.ndarray] = []
+    segments: dict[int, np.ndarray] = {}
     for offset in range(0, len(indices), args.batch):
         chunk = indices[offset : offset + args.batch]
         prefixes, sizes = [], []
@@ -68,13 +68,13 @@ def main() -> None:
             device,
             temperature=args.temperature,
             top_k=64,
-            max_tokens=width * 4,
+            max_tokens=4 * max(height * columns for height, columns in sizes),
             use_amp=True,
             generator=torch.Generator().manual_seed(args.seed),
             height=[height for height, _ in sizes],
-            width=[width for _, width in sizes],
+            width=[columns for _, columns in sizes],
         )
-        for sequence, (height, columns) in zip(generated, sizes, strict=True):
+        for value, sequence, (height, columns) in zip(chunk, generated, sizes, strict=True):
             parsed = parse_rows(sequence, layout.n_color, layout.max_run, layout.width_start)
             grid = decode_rows(parsed[:height], columns)
             if grid.shape != (height, columns):
@@ -83,20 +83,35 @@ def main() -> None:
                     ((0, height - grid.shape[0]), (0, columns - grid.shape[1])),
                     mode="constant",
                 )
-            segments.append(np.asarray(encode_grid(layout, grid), dtype=np.int32))
+            segments[int(value)] = np.asarray(encode_grid(layout, grid), dtype=np.int32)
         if (offset // args.batch) % 20 == 0:
             print(f"  {offset + len(chunk):,} / {len(indices):,}", flush=True)
 
-    offsets = np.zeros(len(segments) + 1, dtype=np.int64)
-    np.cumsum([len(item) for item in segments], out=offsets[1:])
-    merged = np.concatenate(segments) if segments else np.zeros(0, dtype=np.int32)
+    # 按下标对齐存放：未预测的位置留空段，数据集据此判断某条样本有没有预测可用
+    offsets = np.zeros(len(stage_one) + 1, dtype=np.int64)
+    cursor = 0
+    for index in range(len(stage_one)):
+        piece = segments.get(index)
+        if piece is not None:
+            cursor += len(piece)
+        offsets[index + 1] = cursor
+    merged = (
+        np.concatenate([segments[index] for index in sorted(segments)])
+        if segments
+        else np.zeros(0, dtype=np.int32)
+    )
 
     directory = args.data / "stage2"
     np.save(directory / "predicted.npy", merged)
     np.save(directory / "predicted-offsets.npy", offsets)
     (directory / "predicted.json").write_text(
         json.dumps(
-            {"groups": groups, "count": len(segments), "source": str(args.checkpoint)},
+            {
+                "groups": groups,
+                "count": len(stage_one),
+                "predicted": len(segments),
+                "source": str(args.checkpoint),
+            },
             ensure_ascii=False,
             indent=2,
         ),

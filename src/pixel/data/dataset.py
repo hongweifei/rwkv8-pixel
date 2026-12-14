@@ -91,7 +91,7 @@ class TokenDataset(Dataset):
         """
         group = self._predicted.groups
         source = real // group
-        if source >= self._predicted.count:
+        if source >= self._predicted.count or self._predicted.length(source) == 0:
             return False
         return bool(np.random.default_rng(source).random() < self.coarse_mix)
 
@@ -163,6 +163,10 @@ class _PredictedCoarse:
     @property
     def count(self) -> int:
         return len(self.offsets) - 1
+
+    def length(self, index: int) -> int:
+        """该阶段一样本有没有预测粗图；为 0 表示没有。"""
+        return int(self.offsets[index + 1] - self.offsets[index])
 
     def segment(self, index: int) -> np.ndarray:
         start, stop = int(self.offsets[index]), int(self.offsets[index + 1])
