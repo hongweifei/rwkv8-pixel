@@ -134,7 +134,7 @@ def train(
         coarse_mix=coarse_mix,
     )
     val_set = TokenDataset(data_root, stage=stage, indices=val_indices, rosa=config.get("rosa", False))
-    lengths = full.lengths
+    lengths = train_set.lengths
 
     workers = config.get("num_workers", 0)
     # 每批的 token 预算与单批样本上限。预算按实测吞吐取：每步约三万两千 token 时

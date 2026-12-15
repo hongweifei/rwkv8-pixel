@@ -67,6 +67,8 @@ class TokenDataset(Dataset):
             raise FileNotFoundError(
                 f"{self.directory} 下没有预测粗图，先用 scripts/predict_coarse.py 生成"
             )
+        if self._predicted is not None:
+            self.lengths = self._spliced_lengths(self.lengths)
 
     def __len__(self) -> int:
         return len(self.indices)
@@ -82,6 +84,27 @@ class TokenDataset(Dataset):
         if self._predicted is not None and self._use_predicted(real):
             sequence = self._splice(sequence, real)
         return sequence
+
+    def _spliced_lengths(self, lengths: np.ndarray) -> np.ndarray:
+        """按替换后的条件段调整长度。
+
+        预测粗图比真值粗图长得多，替换之后序列整体变长。分批的 token 预算与长度分桶
+        都读这张表，用原长度会让每批实际塞进数倍的 token，超出显存。这里只计算
+        被替换的样本，代价与覆盖量成正比。
+        """
+        adjusted = lengths.copy()
+        groups = self._predicted.groups
+        covered = min(len(adjusted), self._predicted.count * groups)
+        for index in range(covered):
+            source = index // groups
+            replacement = self._predicted.length(source)
+            if replacement == 0:
+                continue
+            segment = self.tokens[int(self.offsets[index]) : int(self.offsets[index + 1])]
+            begin = int(np.flatnonzero(segment == self.layout.coarse_start)[0])
+            end = int(np.flatnonzero(segment == self.layout.coarse_end)[0])
+            adjusted[index] += replacement - (end - begin - 1)
+        return adjusted
 
     def _use_predicted(self, real: int) -> bool:
         """按固定的比例挑出一部分样本改用预测粗图。

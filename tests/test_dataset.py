@@ -364,3 +364,26 @@ def test_predicted_coarse_keeps_index_alignment(tmp_path) -> None:
             assert colours == {filled[group]}, f"第 {index} 条没有拿到自己那一组的预测"
         else:
             assert colours != {3} and colours != {5}, f"第 {index} 条不属于有预测的组"
+
+
+def test_spliced_lengths_reflect_replacement(tmp_path) -> None:
+    """替换条件之后，报出的长度要按替换后的内容算。
+
+    预测粗图比真值粗图长得多，分批的 token 预算读这张表；用原长度会让每批
+    实际塞进数倍的 token。
+    """
+    root = _make_dataset(tmp_path, samples=4, stage=2)
+    _write_predicted(root, groups=2, segments=[[[3] * 16 for _ in range(16)] for _ in range(2)])
+
+    plain = TokenDataset(root, stage=2)
+    mixed = TokenDataset(root, stage=2, coarse_mix=1.0)
+
+    for index in range(len(plain)):
+        replaced = len(mixed.sequence(index))
+        assert mixed.lengths[int(mixed.indices[index])] == replaced, f"第 {index} 条长度不符"
+
+    # 未覆盖到的组保持原长度
+    for index in range(len(plain)):
+        real = int(plain.indices[index])
+        if real // 2 >= 2:
+            assert mixed.lengths[real] == plain.lengths[real]
