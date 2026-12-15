@@ -88,22 +88,17 @@ class TokenDataset(Dataset):
     def _spliced_lengths(self, lengths: np.ndarray) -> np.ndarray:
         """按替换后的条件段调整长度。
 
-        预测粗图比真值粗图长得多，替换之后序列整体变长。分批的 token 预算与长度分桶
-        都读这张表，用原长度会让每批实际塞进数倍的 token，超出显存。这里只计算
-        被替换的样本，代价与覆盖量成正比。
+        预测出的区域与真值区域长度不同，替换之后序列长度随之变化。分批的 token 预算
+        与长度分桶都读这张表，用原长度会让每批的 token 数算错。只处理有预测的样本，
+        代价与覆盖量成正比。
         """
         adjusted = lengths.copy()
-        groups = self._predicted.groups
-        covered = min(len(adjusted), self._predicted.count * groups)
-        for index in range(covered):
-            source = index // groups
-            replacement = self._predicted.length(source)
-            if replacement == 0:
-                continue
+        covered = np.flatnonzero(np.diff(self._predicted.offsets) > 0)
+        for index in covered:
             segment = self.tokens[int(self.offsets[index]) : int(self.offsets[index + 1])]
             begin = int(np.flatnonzero(segment == self.layout.coarse_start)[0])
             end = int(np.flatnonzero(segment == self.layout.coarse_end)[0])
-            adjusted[index] += replacement - (end - begin - 1)
+            adjusted[index] += self._predicted.length(index) - (end - begin - 1)
         return adjusted
 
     def _use_predicted(self, real: int) -> bool:
@@ -112,11 +107,9 @@ class TokenDataset(Dataset):
         选择由样本下标决定，同一份数据每次运行挑中的样本一致，
         训练与验证的可比性因此不受影响。
         """
-        group = self._predicted.groups
-        source = real // group
-        if source >= self._predicted.count or self._predicted.length(source) == 0:
+        if real >= self._predicted.count or self._predicted.length(real) == 0:
             return False
-        return bool(np.random.default_rng(source).random() < self.coarse_mix)
+        return bool(np.random.default_rng(real).random() < self.coarse_mix)
 
     def _splice(self, sequence: np.ndarray, real: int) -> np.ndarray:
         """把粗图段换成模型自己的预测。
@@ -127,8 +120,7 @@ class TokenDataset(Dataset):
         layout = self.layout
         begin = int(np.flatnonzero(sequence == layout.coarse_start)[0])
         end = int(np.flatnonzero(sequence == layout.coarse_end)[0])
-        source = real // self._predicted.groups
-        predicted = self._predicted.segment(source)
+        predicted = self._predicted.segment(real)
         return np.concatenate([sequence[: begin + 1], predicted, sequence[end:]])
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
@@ -172,23 +164,19 @@ class TokenDataset(Dataset):
 
 
 class _PredictedCoarse:
-    """阶段一给出的粗图预测，按阶段一样本分段存放。
+    """预测出的粗图区域，逐条阶段二样本存放。
 
-    阶段二每个（图像，档位）产出若干细块样本，同一组的条件完全相同，
-    因此按阶段一的下标存放即可，组内共用一份。
+    每条样本的条件是它那一块对应的粗图区域，因此按阶段二的下标存放；
+    没有预测的样本留空段，长度为零。
     """
 
-    def __init__(self, tokens: np.ndarray, offsets: np.ndarray, groups: int) -> None:
+    def __init__(self, tokens: np.ndarray, offsets: np.ndarray, count: int) -> None:
         self.tokens = tokens
         self.offsets = offsets
-        self.groups = groups
-
-    @property
-    def count(self) -> int:
-        return len(self.offsets) - 1
+        self.count = count
 
     def length(self, index: int) -> int:
-        """该阶段一样本有没有预测粗图；为 0 表示没有。"""
+        """该阶段二样本有没有预测区域；为零表示没有。"""
         return int(self.offsets[index + 1] - self.offsets[index])
 
     def segment(self, index: int) -> np.ndarray:
@@ -203,7 +191,7 @@ class _PredictedCoarse:
         settings = json.loads(meta_path.read_text(encoding="utf-8"))
         tokens = np.load(directory / "predicted.npy")
         offsets = np.load(directory / "predicted-offsets.npy")
-        return cls(tokens, offsets, int(settings["groups"]))
+        return cls(tokens, offsets, int(settings["count"]))
 
 
 class LengthBucketSampler(Sampler[list[int]]):

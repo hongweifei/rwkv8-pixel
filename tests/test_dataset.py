@@ -220,27 +220,39 @@ def test_collate_keeps_loss_out_of_padding(tmp_path: Path) -> None:
     assert torch.all(out["targets"][:, longest:] == -100)
 
 
-def _write_predicted(root: Path, groups: int, segments: list[list[int]]) -> None:
-    """把预测粗图写到阶段二目录，格式与 predict_coarse.py 一致。"""
+def _write_predicted(root: Path, segments: list) -> None:
+    """把预测区域写到阶段二目录，逐条阶段二样本存放，None 表示该条没有预测。"""
     from pixel.tokens import TokenLayout
     from pixel.twostage import encode_grid
 
     layout = TokenLayout(n_color=N_COLOR, n_tag=VOCAB, max_run=MAX_RUN, n_grid=3)
     directory = root / "stage2"
     directory.mkdir(parents=True, exist_ok=True)
-    encoded = [np.asarray(encode_grid(layout, np.asarray(grid, dtype=np.int64)), dtype=np.int32) for grid in segments]
-    offsets = np.zeros(len(encoded) + 1, dtype=np.int64)
-    np.cumsum([len(item) for item in encoded], out=offsets[1:])
-    np.save(directory / "predicted.npy", np.concatenate(encoded))
+    encoded = {
+        index: np.asarray(encode_grid(layout, np.asarray(grid, dtype=np.int64)), dtype=np.int32)
+        for index, grid in enumerate(segments)
+        if grid is not None
+    }
+    offsets = np.zeros(len(segments) + 1, dtype=np.int64)
+    cursor = 0
+    for index in range(len(segments)):
+        piece = encoded.get(index)
+        if piece is not None:
+            cursor += len(piece)
+        offsets[index + 1] = cursor
+    merged = np.concatenate(list(encoded.values())) if encoded else np.zeros(0, dtype=np.int32)
+    np.save(directory / "predicted.npy", merged)
     np.save(directory / "predicted-offsets.npy", offsets)
-    (directory / "predicted.json").write_text(json.dumps({"groups": groups, "count": len(encoded)}), encoding="utf-8")
+    (directory / "predicted.json").write_text(
+        json.dumps({"count": len(segments), "predicted": len(encoded)}), encoding="utf-8"
+    )
 
 
 def test_coarse_mix_replaces_condition_for_selected_samples(tmp_path) -> None:
     """被选中的样本，粗图段换成预测内容；其余样本保持原样。"""
     root = _make_dataset(tmp_path, samples=4, stage=2)
     # 每组两条样本，共两组，预测粗图全填 3
-    _write_predicted(root, groups=2, segments=[[[3] * 16 for _ in range(16)] for _ in range(2)])
+    _write_predicted(root, [[[3] * 16 for _ in range(16)] for _ in range(4)])
 
     from pixel.runs import parse_rows
 
@@ -266,7 +278,7 @@ def test_coarse_mix_replaces_condition_for_selected_samples(tmp_path) -> None:
 
 def test_coarse_mix_zero_keeps_every_sample(tmp_path) -> None:
     root = _make_dataset(tmp_path, samples=4, stage=2)
-    _write_predicted(root, groups=2, segments=[[[3] * 16 for _ in range(16)] for _ in range(2)])
+    _write_predicted(root, [[[3] * 16 for _ in range(16)] for _ in range(4)])
     plain = TokenDataset(root, stage=2)
     mixed = TokenDataset(root, stage=2, coarse_mix=0.0)
     for index in range(len(plain)):
@@ -287,7 +299,10 @@ def test_coarse_mix_requires_prediction_file(tmp_path) -> None:
 def test_coarse_mix_selection_is_stable_across_runs(tmp_path) -> None:
     """同一份数据两次构造，挑中的样本一致。"""
     root = _make_dataset(tmp_path, samples=6, stage=2)
-    _write_predicted(root, groups=2, segments=[[[3] * 16 for _ in range(16)] for _ in range(3)])
+    _write_predicted(
+        root,
+        [[[3] * 16 for _ in range(16)] if index % 2 == 0 else None for index in range(6)],
+    )
     first = TokenDataset(root, stage=2, coarse_mix=0.5)
     second = TokenDataset(root, stage=2, coarse_mix=0.5)
     for index in range(len(first)):
@@ -310,49 +325,33 @@ def test_sampler_length_matches_iteration() -> None:
     assert sum(len(batch) for batch in sampler) == len(lengths)
 
 
-def test_predicted_coarse_keeps_index_alignment(tmp_path) -> None:
-    """预测按阶段一下标存放，中间留空不应让后续样本错位。
 
-    预测只在训练集上进行，跳过的验证样本会留下空段；若按压缩后的顺序存，
-    后面的样本会拿到别的图的条件。
+
+def test_predicted_coarse_keeps_index_alignment(tmp_path) -> None:
+    """预测逐条阶段二样本存放，中间留空不应让后续样本错位。
+
+    预测只在训练集上进行，跳过的样本会留下空段；若按压缩后的顺序存，
+    后面的样本会拿到别的样本的条件。
     """
     root = _make_dataset(tmp_path, samples=6, stage=2)
-    from pixel.tokens import TokenLayout
-    from pixel.twostage import encode_grid
-
-    layout = TokenLayout(n_color=N_COLOR, n_tag=VOCAB, max_run=MAX_RUN, n_grid=3)
-    directory = root / "stage2"
-    # 组 0 与组 2 有预测，组 1 留空
     filled = {0: 3, 2: 5}
-    pieces = [
-        np.asarray(encode_grid(layout, np.full((16, 16), colour, dtype=np.int64)), dtype=np.int32)
-        for colour in filled.values()
+    segments = [
+        None if filled.get(index) is None else np.full((16, 16), filled[index], dtype=np.int64)
+        for index in range(6)
     ]
-    slots = 3
-    offsets = np.zeros(slots + 1, dtype=np.int64)
-    cursor = 0
-    for index in range(slots):
-        piece = filled.get(index)
-        if piece is not None:
-            cursor += len(next(iter(pieces)))
-        offsets[index + 1] = cursor
-    np.save(directory / "predicted.npy", np.concatenate(pieces))
-    np.save(directory / "predicted-offsets.npy", offsets)
-    (directory / "predicted.json").write_text(
-        json.dumps({"groups": 2, "count": slots, "predicted": len(filled)}), encoding="utf-8"
-    )
+    _write_predicted(root, segments)
 
     from pixel.runs import parse_rows
 
     mixed = TokenDataset(root, stage=2, coarse_mix=1.0)
     plain = TokenDataset(root, stage=2)
+    layout = plain.layout
     assert mixed._predicted is not None
-    assert mixed._predicted.length(0) > 0
-    assert mixed._predicted.length(1) == 0
-    assert mixed._predicted.length(2) > 0
+    for index in range(6):
+        assert (mixed._predicted.length(index) > 0) == (index in filled)
 
     for index in range(len(plain)):
-        group = int(plain.indices[index]) // 2
+        real = int(plain.indices[index])
         replaced = mixed.sequence(index)
         begin = int(np.flatnonzero(replaced == layout.coarse_start)[0]) + 1
         stop = int(np.flatnonzero(replaced == layout.coarse_end)[0])
@@ -360,30 +359,25 @@ def test_predicted_coarse_keeps_index_alignment(tmp_path) -> None:
             replaced[begin:stop].tolist(), layout.n_color, layout.max_run, layout.width_start
         )
         colours = {colour for row in rows for colour, _ in row.runs}
-        if group in filled:
-            assert colours == {filled[group]}, f"第 {index} 条没有拿到自己那一组的预测"
+        if real in filled:
+            assert colours == {filled[real]}, f"第 {index} 条没有拿到自己的预测"
         else:
-            assert colours != {3} and colours != {5}, f"第 {index} 条不属于有预测的组"
+            assert colours != {3} and colours != {5}, f"第 {index} 条不属于有预测的样本"
 
 
 def test_spliced_lengths_reflect_replacement(tmp_path) -> None:
     """替换条件之后，报出的长度要按替换后的内容算。
 
-    预测粗图比真值粗图长得多，分批的 token 预算读这张表；用原长度会让每批
-    实际塞进数倍的 token。
+    分批的 token 预算读这张表；用原长度会让每批的 token 数算错。
     """
     root = _make_dataset(tmp_path, samples=4, stage=2)
-    _write_predicted(root, groups=2, segments=[[[3] * 16 for _ in range(16)] for _ in range(2)])
+    _write_predicted(root, [[[3] * 16 for _ in range(16)] if index < 2 else None for index in range(4)])
 
     plain = TokenDataset(root, stage=2)
     mixed = TokenDataset(root, stage=2, coarse_mix=1.0)
 
     for index in range(len(plain)):
-        replaced = len(mixed.sequence(index))
-        assert mixed.lengths[int(mixed.indices[index])] == replaced, f"第 {index} 条长度不符"
-
-    # 未覆盖到的组保持原长度
-    for index in range(len(plain)):
         real = int(plain.indices[index])
-        if real // 2 >= 2:
+        assert mixed.lengths[real] == len(mixed.sequence(index)), f"第 {index} 条长度不符"
+        if real >= 2:
             assert mixed.lengths[real] == plain.lengths[real]
