@@ -1,25 +1,26 @@
-data: data/two-stage-100k-4096
+data: data/two-stage-100k-m1
 output: out/stage1
 device: auto
 
 # 阶段一：在每个档位的粗网格上生成整图。
 # 粗网格边长取 16、32、64，配五种比例，共十五档。每张插画按三档各产出一条样本，
 # 因此六个分辨率档都有数据。
-d_model: 512
+d_model: 640
 n_layer: 12
 n_head: 8
 ffn_ratio: 4.0
-head_dim: 768
+head_dim: 1024
+# 输出头加宽：颜色分类是当前的瓶颈，教师强制下准确率四成二，加宽这一段直接
+# 增加判别力，参数量只涨一成二。块长与深度保持不变，训练时长因此可控。
 
 # 块内并行的时间步长。实测每步 1.44 秒 / 19.5k token 每秒（块长 128），
 # 1.05 秒 / 26.8k（块长 256），1.88 秒 / 15.0k（块长 64），峰值显存都是 13.3 GiB。
 # 512 与 256 持平，取 256。
 chunk: 256
 
-# 梯度检查点。关掉之后每步少跑一整遍前向：同样的 16,640 token 下从 19.4k 提到
-# 27.3k token 每秒，快 1.41 倍。词表缩到四千色后显存也降下来了，峰值从 16.5 GB
-# 降到 10 GB 出头，因此不再需要它。批再大一档（25,600 token）会超出显存。
-grad_checkpoint: false
+# 梯度检查点。扩到一亿五千四百万参数后，一万六千 token 的单批在关掉检查点时
+# 就超出显存；开着它配三万两千的单批实测 25.7k token 每秒，是当前最快的一档。
+grad_checkpoint: true
 deepembed: true
 rosa: true
 
@@ -31,11 +32,11 @@ compile: false
 # 按 token 预算出批：短样本给大批、长样本给小批，固定样本数会让短样本吃不满算力。
 # 实测序列一千、批四只有 14.0k tok/s，批十六到 34.9k，批三十二到 36.6k；
 # 补齐到 128 的整数倍而非少数固定档，补齐浪费从 1.28 倍降到 1.04 倍。
-# 单批取一万六千 token，累积四步得到六万四千的有效批。
-epochs: 6
-token_budget: 16384
+# 单批取三万两千 token，累积两步得到六万四千的有效批，每轮约四点三小时。
+epochs: 5
+token_budget: 32768
 max_batch: 32
-accumulate: 4
+accumulate: 2
 lr: 0.0006
 weight_decay: 0.01
 warmup_ratio: 0.03

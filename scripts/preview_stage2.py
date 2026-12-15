@@ -107,6 +107,7 @@ def main() -> None:
 
     device = torch.device(args.device)
     coarse_model, layout, meta, val_indices = load_model(args.stage1, device)
+    margin = int(meta.get("stage_two_margin", 0))
     fine_model, _, _, _ = load_model(args.stage2, device)
     palette = np.load(args.data / "palette.npy")
     dataset = TokenDataset(args.data, stage=1, indices=np.asarray(val_indices))
@@ -157,7 +158,9 @@ def main() -> None:
             for left in range(0, tier.width, block):
                 targets.append(
                     StageTwoSample(
-                        coarse=coarse_region(coarse, top, left, block, tier.ratio),
+                        coarse=coarse_region(
+                            coarse, top, left, block, tier.ratio, margin
+                        ),
                         fine=np.zeros((0, 0), dtype=np.int64),
                         origin=(top, left),
                     )

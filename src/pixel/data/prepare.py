@@ -78,6 +78,9 @@ class SourceSpec:
     # 一张图的全部分块在三个档位下约一百五十个，数据量上万后阶段二会膨胀到
     # 上千万条；按等距抽取可以保留跨图的多样性，同时把总量控制在可训练的规模
     stage_two_blocks: int | None = None
+    # 阶段二的条件区域向四周各扩展几个粗格。相邻块因此共享粗格，
+    # 接缝两侧拿到同一片信息；0 表示只取块自身对应的区域
+    stage_two_margin: int = 0
 
 
 def tokenize(text: str) -> list[str]:
@@ -292,7 +295,7 @@ class _Encoder:
                         dtype=np.int32,
                     )
                 )
-                blocks = split_blocks(fine, coarse, tier.ratio, tier.block)
+                blocks = split_blocks(fine, coarse, tier.ratio, tier.block, spec.stage_two_margin)
                 for sample in _spread(blocks, spec.stage_two_blocks):
                     stage_two.append(
                         np.asarray(
@@ -482,6 +485,7 @@ def prepare(
             convert_colors=entry.get("convert_colors", 0),
             tier_levels=entry.get("tier_levels"),
             stage_two_blocks=entry.get("stage_two_blocks"),
+            stage_two_margin=entry.get("stage_two_margin", 0),
         )
         root = Path(entry["root"])
         paths = sorted(root.glob(spec.pattern))
@@ -569,6 +573,7 @@ def prepare(
         "vocab_total": layout.vocab_size,
         # 阶段二每个档位保留的细块数，None 表示全部。复核脚本据此还原取样
         "stage_two_blocks": resolved[0][1].stage_two_blocks,
+        "stage_two_margin": resolved[0][1].stage_two_margin,
         "tiers": [
             {
                 "height": tier.height,

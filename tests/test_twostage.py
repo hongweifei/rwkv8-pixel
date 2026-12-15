@@ -142,3 +142,43 @@ def test_stage_two_target_can_be_decoded() -> None:
     values = [token for token in sequence[start:stop] if token <= layout.row_end]
     rows = parse_rows(values, layout.n_color, layout.max_run, layout.width_start)
     np.testing.assert_array_equal(decode_rows(rows, 16), fine)
+
+
+def test_coarse_region_margin_overlaps_neighbours() -> None:
+    """带边距的区域让相邻块共享粗格。
+
+    不扩展时相邻块的条件互不相交，接缝两侧没有任何共同信息；
+    扩展一圈之后两者至少共享一列粗格。
+    """
+    coarse = np.arange(64, dtype=np.int64).reshape(8, 8)
+    plain_left = coarse_region(coarse, 0, 0, 8, 4, margin=0)
+    plain_right = coarse_region(coarse, 0, 8, 8, 4, margin=0)
+    assert plain_left.shape == (2, 2) and plain_right.shape == (2, 2)
+    assert not set(plain_left.ravel().tolist()) & set(plain_right.ravel().tolist())
+
+    wide_left = coarse_region(coarse, 0, 0, 8, 4, margin=1)
+    wide_right = coarse_region(coarse, 0, 8, 8, 4, margin=1)
+    assert wide_left.shape == (4, 4) and wide_right.shape == (4, 4)
+    assert set(wide_left.ravel().tolist()) & set(wide_right.ravel().tolist())
+
+
+def test_coarse_region_margin_clips_at_grid_edge() -> None:
+    """窗口超出网格时按边界截断。"""
+    coarse = np.arange(64, dtype=np.int64).reshape(8, 8)
+    corner = coarse_region(coarse, 0, 0, 8, 4, margin=2)
+    assert corner.shape == (6, 6)
+    assert corner[0, 0] == coarse[0, 0]
+    far = coarse_region(coarse, 24, 24, 8, 4, margin=2)
+    assert far.shape == (4, 4)
+    assert far[-1, -1] == coarse[-1, -1]
+
+
+def test_split_blocks_with_margin_shares_context() -> None:
+    """切块时带上边距，相邻块的条件区域互相重叠。"""
+    fine = np.zeros((16, 16), dtype=np.int64)
+    coarse = np.zeros((4, 4), dtype=np.int64)
+    plain = split_blocks(fine, coarse, 4, 8, margin=0)
+    wide = split_blocks(fine, coarse, 4, 8, margin=1)
+    assert len(plain) == len(wide) == 4
+    assert plain[0].coarse.shape == (2, 2)
+    assert wide[0].coarse.shape == (4, 4)

@@ -1,4 +1,4 @@
-data: data/two-stage-100k-4096
+data: data/two-stage-100k-m1
 output: out/stage2
 device: auto
 

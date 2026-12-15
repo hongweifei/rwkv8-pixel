@@ -30,6 +30,9 @@ def prepare(
     stage_two_blocks: Annotated[
         int | None, typer.Option(help="每个档位最多取几个细块进阶段二，缺省取全部")
     ] = None,
+    stage_two_margin: Annotated[
+        int, typer.Option(help="阶段二条件区域向四周扩展几个粗格，相邻块因此共享粗格")
+    ] = 0,
     workers: Annotated[int | None, typer.Option(help="编码进程数，缺省按 CPU 核数")] = None,
 ) -> None:
     """整理数据集：调色板、描述词表与两阶段的游程编码缓存。"""
@@ -40,6 +43,7 @@ def prepare(
     for entry in entries:
         if stage_two_blocks is not None:
             entry["stage_two_blocks"] = stage_two_blocks
+        entry["stage_two_margin"] = stage_two_margin
     run(
         resolve_sources(entries),
         output,

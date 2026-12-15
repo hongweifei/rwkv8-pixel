@@ -28,20 +28,24 @@ class StageTwoSample:
 
 
 def coarse_region(
-    coarse: np.ndarray, top: int, left: int, block: int, ratio: int
+    coarse: np.ndarray, top: int, left: int, block: int, ratio: int, margin: int = 0
 ) -> np.ndarray:
-    """取细块在粗网格上对应的区域。
+    """取细块在粗网格上对应的区域，可向四周各扩展 ``margin`` 个粗格。
 
     ``top`` 与 ``left`` 是细块在细网格上的像素坐标，除以 ``ratio`` 得到粗网格坐标。
+
+    扩展之后相邻块的条件区域互相重叠，接缝两侧因此拿到同一片粗格信息；不扩展时
+    每块只看得到自己那一片，相邻区域互不相交。窗口超出网格时按边界截断。
     """
-    size = max(1, block // ratio)
-    coarse_top = top // ratio
-    coarse_left = left // ratio
+    base = max(1, block // ratio)
+    size = base + 2 * margin
+    coarse_top = max(0, top // ratio - margin)
+    coarse_left = max(0, left // ratio - margin)
     return coarse[coarse_top : coarse_top + size, coarse_left : coarse_left + size]
 
 
 def split_blocks(
-    fine: np.ndarray, coarse: np.ndarray, ratio: int, block: int
+    fine: np.ndarray, coarse: np.ndarray, ratio: int, block: int, margin: int = 0
 ) -> list[StageTwoSample]:
     """把一张细网格图切成若干块，每块配上它在粗图上的对应区域。
 
@@ -53,7 +57,7 @@ def split_blocks(
     for top in range(0, height, block):
         for left in range(0, width, block):
             piece = fine[top : top + block, left : left + block]
-            region = coarse_region(coarse, top, left, block, ratio)
+            region = coarse_region(coarse, top, left, block, ratio, margin)
             out.append(StageTwoSample(coarse=region, fine=piece, origin=(top, left)))
     return out
 
