@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw
 sys.path.insert(0, "src")
 
 from pixel.data import TokenDataset  # noqa: E402
+from pixel.metrics import seam_ratio  # noqa: E402
 from pixel.runs import decode_rows, parse_rows  # noqa: E402
 from pixel.sample import (  # noqa: E402
     Condition,
@@ -47,38 +48,6 @@ def decode(sequence, layout, height: int, width: int) -> np.ndarray:
             grid, ((0, height - grid.shape[0]), (0, width - grid.shape[1])), mode="constant"
         )
     return grid
-
-
-def seam_ratio(grid: np.ndarray, palette: np.ndarray, block: int) -> tuple[float, float]:
-    """块边界两侧的颜色差与块内相邻像素的颜色差之比。
-
-    比值为一说明边界与内部的连续性相当；越大说明边界处的不连续越明显。
-    逐块独立生成会在边界处留下比内部更大的颜色落差，这个比值把落差量出来。
-    """
-    opaque = grid > 0
-    rgb = np.zeros(grid.shape + (3,), dtype=np.float32)
-    rgb[opaque] = palette[grid[opaque].astype(np.int64) - 1].astype(np.float32)
-
-    def ratio(axis: int) -> float:
-        count = grid.shape[axis]
-        left = np.take(rgb, np.arange(count - 1), axis=axis)
-        right = np.take(rgb, np.arange(1, count), axis=axis)
-        step = np.moveaxis(np.linalg.norm(left - right, axis=-1), axis, 0)
-        keep = np.moveaxis(
-            np.take(opaque, np.arange(count - 1), axis=axis)
-            & np.take(opaque, np.arange(1, count), axis=axis),
-            axis,
-            0,
-        )
-        boundary = (np.arange(1, count) % block) == 0
-        at_boundary = step[boundary][keep[boundary]]
-        inside = step[~boundary][keep[~boundary]]
-        if at_boundary.size == 0 or inside.size == 0:
-            return float("nan")
-        # 两侧各加一个色阶单位：块内完全同色时比值仍有定义
-        return float((at_boundary.mean() + 1.0) / (inside.mean() + 1.0))
-
-    return ratio(1), ratio(0)
 
 
 def main() -> None:
