@@ -239,8 +239,8 @@ def train(
                         targets,
                         loss_mask,
                         predicted,
-                        batch.get("area"),
-                        batch.get("condition_mean"),
+                        (batch["area"].to(device, non_blocking=True) if "area" in batch else None),
+                        (batch["condition_mean"].to(device, non_blocking=True) if "condition_mean" in batch else None),
                     )
                 total_loss += loss.item()
                 batches += 1
@@ -270,8 +270,8 @@ def train(
                     targets,
                     loss_mask,
                     predicted,
-                    batch.get("area"),
-                    batch.get("condition_mean"),
+                    (batch["area"].to(device, non_blocking=True) if "area" in batch else None),
+                    (batch["condition_mean"].to(device, non_blocking=True) if "condition_mean" in batch else None),
                 )
 
             # 分块时间混合在极端序列上可能出现非有限值。跳过该步并计数，
