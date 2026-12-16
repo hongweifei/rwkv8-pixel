@@ -179,5 +179,15 @@ def reconstruct(
     run_reconstruct(load_config(config), count=count, seed=seed, output=output)
 
 
+@app.command()
+def gui(
+    config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/local-sample.yaml"),
+) -> None:
+    """打开文生图界面。"""
+    from .gui import main as run_gui
+
+    run_gui(config)
+
+
 if __name__ == "__main__":
     app()
