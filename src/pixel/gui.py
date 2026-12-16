@@ -133,9 +133,9 @@ class App:
         self.var_stage2 = tk.StringVar(value=str(Path("out/local/stage2.pt")))
         self.var_device = tk.StringVar(value=str(config.get("device", "cpu")))
         self.var_prompt = tk.StringVar(value="1girl long hair blue eyes smile")
-        self.var_length = tk.StringVar(value="256")
-        self.var_aspect = tk.StringVar(value="3:4")
-        self.var_num = tk.IntVar(value=4)
+        self.var_length = tk.StringVar(value="128")
+        self.var_aspect = tk.StringVar(value="1:1")
+        self.var_num = tk.IntVar(value=2)
         self.var_temp = tk.DoubleVar(value=0.9)
         self.var_topk = tk.IntVar(value=64)
         self.var_seed = tk.IntVar(value=0)
@@ -222,6 +222,7 @@ class App:
     def _generate(self) -> None:
         if getattr(self, "_busy", False):
             return
+        # tkinter 变量只能在主线程里读，后台线程读会抛异常；这里一次取完
         params = {
             "prompt": self.var_prompt.get(),
             "length": int(self.var_length.get()),
@@ -232,23 +233,25 @@ class App:
             "seed": int(self.var_seed.get()),
             "overlap": bool(self.var_overlap.get()),
         }
+        paths = {
+            "data_root": self.var_data.get(),
+            "stage1": self.var_stage1.get(),
+            "stage2": self.var_stage2.get(),
+            "device": self.var_device.get(),
+        }
         self._busy = True
         self.button.state(["disabled"])
-        self.var_status.set("生成中…（首次加载模型较慢）")
-        threading.Thread(target=self._worker, args=(params,), daemon=True).start()
+        self.var_status.set("生成中…")
+        threading.Thread(target=self._worker, args=(paths, params), daemon=True).start()
 
-    def _worker(self, params: dict) -> None:
+    def _worker(self, paths: dict, params: dict) -> None:
         try:
-            generator = Generator(
-                data_root=self.var_data.get(),
-                stage1=self.var_stage1.get(),
-                stage2=self.var_stage2.get(),
-                device=self.var_device.get(),
-            )
+            generator = Generator(**paths)
             images, palette, coarse_only = generator.run(**params)
-            self.queue.put(("ok", (images, palette, coarse_only, generator.device)))
+            self.queue.put(("ok", (images, palette, coarse_only, paths["device"])))
         except Exception:  # noqa: BLE001
             self.queue.put(("error", traceback.format_exc()))
+
 
     def _poll(self) -> None:
         try:
