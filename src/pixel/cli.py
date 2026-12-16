@@ -131,6 +131,41 @@ def sample(
 
 
 @app.command()
+def imagine(
+    stage1: Annotated[Path, typer.Option(help="阶段一权重")] = Path("out/stage1/best.pt"),
+    stage2: Annotated[Path, typer.Option(help="阶段二权重")] = Path("out/stage2/best.pt"),
+    config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/local-sample.yaml"),
+    prompt: Annotated[str, typer.Option(help="描述")] = "1girl long hair blue eyes smile",
+    num: Annotated[int, typer.Option(help="生成张数")] = 4,
+    temperature: Annotated[float, typer.Option(help="采样温度")] = 0.9,
+    top_k: Annotated[int, typer.Option(help="截断到概率最高的前 k 个")] = 64,
+    seed: Annotated[int, typer.Option(help="随机种子")] = 0,
+    overlap: Annotated[bool, typer.Option(help="两起点重叠平均，磨平块间接缝")] = True,
+    output: Annotated[Path, typer.Option(help="输出文件")] = Path("out/imagine.png"),
+    length: Annotated[int, typer.Option(help="目标长边，取 64、128 或 256")] = 256,
+    aspect: Annotated[str, typer.Option(help="宽高比，取 1:1、4:3、3:4、2:1 或 1:2")] = "3:4",
+) -> None:
+    """按描述生成像素画，跑完整的两阶段管线。"""
+    from .config import load_config
+    from .pipeline import run_imagine
+
+    run_imagine(
+        load_config(config),
+        stage1,
+        stage2,
+        prompt,
+        num=num,
+        length=length,
+        aspect=aspect,
+        temperature=temperature,
+        top_k=top_k,
+        seed=seed,
+        overlap=overlap,
+        output=output,
+    )
+
+
+@app.command()
 def reconstruct(
     config: Annotated[Path, typer.Option("--config", "-c", help="配置文件")] = Path("configs/stage1-5090.yaml"),
     count: Annotated[int, typer.Option(help="重建多少张")] = 8,

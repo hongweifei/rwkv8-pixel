@@ -28,140 +28,20 @@ from pixel.metrics import (  # noqa: E402
     to_rgb,
 )
 from pixel.palette import PaletteMapper  # noqa: E402
-from pixel.runs import decode_rows, parse_rows  # noqa: E402
+from pixel.pipeline import decode_grid as decode  # noqa: E402
+from pixel.pipeline import refine  # noqa: E402
 from pixel.sample import (  # noqa: E402
     Condition,
     build_prefix,
-    build_prefix_stage_two,
     sample_codes,
 )
 from pixel.sampling import load_model  # noqa: E402
 from pixel.tiers import TIERS  # noqa: E402
-from pixel.twostage import (  # noqa: E402
-    StageTwoSample,
-    assemble,
-    block_origins,
-    coarse_region,
-    encode_grid,
-)
-
-
-def decode(sequence, layout, height: int, width: int) -> np.ndarray:
-    parsed = parse_rows(sequence, layout.n_color, layout.max_run, layout.width_start)
-    grid = decode_rows(parsed[:height], width)
-    if grid.shape != (height, width):
-        grid = np.pad(
-            grid, ((0, height - grid.shape[0]), (0, width - grid.shape[1])), mode="constant"
-        )
-    return grid
 
 
 def unpack(values: np.ndarray, offsets: np.ndarray, index: int, shape) -> np.ndarray:
     begin, stop = int(offsets[index]), int(offsets[index + 1])
     return values[begin:stop].reshape(int(shape[0]), int(shape[1])).astype(np.int64)
-
-
-def refine(
-    model,
-    layout,
-    device,
-    mapper,
-    palette,
-    tiers,
-    conditions,
-    coarses,
-    margin,
-    overlap: bool,
-    seed: int,
-    chunk: int = 64,
-) -> list[np.ndarray]:
-    """把一批图的全部块汇成一次生成，按起点各拼一张后取平均。"""
-    origins = [(0, 0)]
-    if overlap:
-        origins.append((tiers[0].block // 2, tiers[0].block // 2))
-
-    rendered: list[list[np.ndarray]] = []
-    for origin in origins:
-        blocks: list[tuple[int, StageTwoSample]] = []
-        for position, tier in enumerate(tiers):
-            for top, left in block_origins(tier.height, tier.width, tier.block, origin):
-                region = coarse_region(
-                    coarses[position], top, left, tier.block, tier.ratio, margin
-                )
-                blocks.append(
-                    (
-                        position,
-                        StageTwoSample(
-                            coarse=region,
-                            fine=np.zeros((0, 0), dtype=np.int64),
-                            origin=(top, left),
-                        ),
-                    )
-                )
-
-        finished: list[StageTwoSample] = []
-        for offset in range(0, len(blocks), chunk):
-            piece_list = blocks[offset : offset + chunk]
-            prefixes, sizes = [], []
-            for position, item in piece_list:
-                tier = tiers[position]
-                prefixes.append(
-                    build_prefix_stage_two(
-                        layout, conditions[position], encode_grid(layout, item.coarse)
-                    )
-                )
-                sizes.append(
-                    (
-                        min(tier.block, tier.height - item.origin[0]),
-                        min(tier.block, tier.width - item.origin[1]),
-                    )
-                )
-            width = max(len(item) for item in prefixes)
-            batch = torch.full((len(prefixes), width), layout.pad, dtype=torch.long)
-            for row, item in enumerate(prefixes):
-                batch[row, : len(item)] = torch.from_numpy(item.astype(np.int64))
-            produced = sample_codes(
-                model,
-                batch.to(device),
-                device,
-                temperature=0.9,
-                top_k=64,
-                max_tokens=6 * max(rows * cols for rows, cols in sizes),
-                use_amp=True,
-                generator=torch.Generator().manual_seed(seed),
-                height=[rows for rows, _ in sizes],
-                width=[cols for _, cols in sizes],
-            )
-            for (_, item), piece, (rows, cols) in zip(piece_list, produced, sizes, strict=True):
-                finished.append(
-                    StageTwoSample(
-                        coarse=item.coarse,
-                        fine=decode(piece, layout, rows, cols),
-                        origin=item.origin,
-                    )
-                )
-
-        images = []
-        cursor = 0
-        for position, tier in enumerate(tiers):
-            count = len(block_origins(tier.height, tier.width, tier.block, origin))
-            images.append(assemble(tier.height, tier.width, finished[cursor : cursor + count]))
-            cursor += count
-        rendered.append(images)
-
-    if len(rendered) == 1:
-        return rendered[0]
-
-    # 重叠平均在 RGB 空间做，再映回最近的调色板颜色
-    blended: list[np.ndarray] = []
-    for first, second in zip(rendered[0], rendered[1], strict=True):
-        left = to_rgb(first, palette)
-        right = to_rgb(second, palette)
-        average = ((left + right) / 2.0).round().clip(0, 255).astype(np.uint8)
-        codes = mapper(average.reshape(-1, 3)).reshape(average.shape[:2]) + 1
-        codes[first == 0] = 0
-        blended.append(codes.astype(np.int64))
-    return blended
 
 
 def main() -> None:

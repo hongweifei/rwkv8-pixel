@@ -137,6 +137,19 @@ uv run pixel sample --config configs/stage1-5090.yaml \
 
 `--length` 取 64、128 或 256，`--aspect` 取 `1:1`、`4:3`、`3:4`、`2:1` 或 `1:2`。阶段一生成粗网格整图。
 
+完整的两阶段生成用 `imagine`：
+
+```bash
+uv run pixel imagine \
+  --stage1 out/stage1/best.pt --stage2 out/stage2/best.pt \
+  --config configs/local-sample.yaml \
+  --prompt "1girl long hair blue eyes smile" --length 256 --aspect 3:4 --num 4
+```
+
+阶段二按两个起点各拼一张、在 RGB 空间取平均，`--overlap` 可关。设备按可用性自动选择，CUDA、ROCm、XPU、MPS 与 CPU 走同一条路径。
+
+训练检查点带优化器状态，体积是权重的三倍。导出推理包用 scripts/export_checkpoint.py。
+
 编码无损性可以逐样本校验：
 
 ```bash
