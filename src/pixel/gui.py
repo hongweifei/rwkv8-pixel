@@ -98,7 +98,7 @@ class Generator:
 
         sequences = sample_codes(
             stage1_model,
-            torch.from_numpy(batch),
+            torch.from_numpy(batch).to(device),
             device,
             temperature=temperature,
             top_k=top_k,
