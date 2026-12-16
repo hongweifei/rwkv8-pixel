@@ -144,15 +144,21 @@ class PixelLM(nn.Module):
         """
         batch, length = shape
         weights = area.reshape(-1)
-        if weights.sum() == 0:
+        positions = (weights > 0).nonzero().flatten()
+        if positions.numel() == 0:
             return rows.new_zeros(())
-        colours = rows[: weights.shape[0], : self.colour_rgb.shape[0]]
+        # 只对颜色位置算分布与期望色：覆盖像素数为零的位置不参与结果，
+        # 全量算一遍要多开一张 (全部位置 × 颜色数) 的浮点表
+        colours = rows[positions][:, : self.colour_rgb.shape[0]]
         probabilities = torch.softmax(colours.float(), dim=-1)
-        expected = probabilities @ self.colour_rgb
-        expected = expected * weights.unsqueeze(-1)
-        totals = expected.view(batch, length, 3).sum(dim=1)
-        counts = weights.view(batch, length).sum(dim=1, keepdim=True).clamp(min=1.0)
-        mean = totals / counts
+        expected = (probabilities @ self.colour_rgb).to(probabilities.dtype)
+        expected = expected * weights[positions].to(expected.dtype).unsqueeze(-1)
+        sample = positions // length
+        totals = expected.new_zeros((batch, 3)).index_add(0, sample, expected)
+        counts = expected.new_zeros((batch, 1)).index_add(
+            0, sample, weights[positions].to(expected.dtype).unsqueeze(-1)
+        )
+        mean = totals / counts.clamp(min=1.0)
         return (mean - condition_mean.to(mean.dtype)).norm(dim=-1).mean()
 
     def _length_weight(self, targets: torch.Tensor) -> torch.Tensor:
