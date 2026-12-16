@@ -28,7 +28,7 @@ from .visual import grid_image
 
 LENGTHS = ("64", "128", "256")
 ASPECTS = ("1:1", "4:3", "3:4", "2:1", "1:2")
-DEVICES = ("auto", "cuda", "cpu")
+DEVICES = ("auto", "cuda", "cpu", "directml")
 TILE = 192
 _MODEL_CACHE: dict = {}
 

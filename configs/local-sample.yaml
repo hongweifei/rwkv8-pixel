@@ -1,2 +1,2 @@
 data: out/local
-device: cpu
+device: auto

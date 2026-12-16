@@ -12,9 +12,29 @@ from collections.abc import Iterator
 import torch
 
 
+def _directml_device() -> torch.device | None:
+    """有 torch-directml 且识别到设备时返回它的设备，否则返回 None。
+
+    这是 Windows 上的 Direct3D 12 后端：AMD 核显在 ROCm 运行时不支持分配显存时，
+    可以走这条路径。未安装 torch-directml 时静默跳过，由调用方回退到 CPU。
+    """
+    try:
+        import torch_directml  # noqa: PLC0415
+    except ImportError:
+        return None
+    if torch_directml.device_count() <= 0:
+        return None
+    return torch_directml.device()
+
+
 def resolve_device(prefer: str = "auto") -> torch.device:
-    if prefer and prefer != "auto":
+    if prefer and prefer not in ("auto", "directml", "dml"):
         return torch.device(prefer)
+    if prefer in ("directml", "dml"):
+        directml = _directml_device()
+        if directml is None:
+            raise RuntimeError("指定了 DirectML，但当前环境没有可用的 torch-directml 设备")
+        return directml
     if torch.cuda.is_available():
         return torch.device("cuda")
     xpu = getattr(torch, "xpu", None)
@@ -23,6 +43,9 @@ def resolve_device(prefer: str = "auto") -> torch.device:
     mps = getattr(torch.backends, "mps", None)
     if mps is not None and mps.is_available():
         return torch.device("mps")
+    directml = _directml_device()
+    if directml is not None:
+        return directml
     return torch.device("cpu")
 
 
@@ -30,7 +53,7 @@ def backend_name(device: torch.device) -> str:
     """返回设备所属的加速后端名称，用于日志与配置核对。
 
     ROCm 版的 PyTorch 把 AMD 显卡同样暴露在 torch.cuda 命名空间下，设备类型仍是
-    "cuda"，只能靠 torch.version.hip 区分。
+    "cuda"，只能靠 torch.version.hip 区分。DirectML 的设备类型是 privateuseone。
     """
     if device.type == "cuda":
         return "ROCm" if torch.version.hip else "CUDA"
@@ -38,6 +61,8 @@ def backend_name(device: torch.device) -> str:
         return "XPU"
     if device.type == "mps":
         return "MPS"
+    if device.type == "privateuseone":
+        return "DirectML"
     return "CPU"
 
 
@@ -56,6 +81,11 @@ def describe_device(device: torch.device) -> str:
         return f"{properties.name}（{backend}，{properties.total_memory / 2**30:.1f} GiB）"
     if device.type == "mps":
         return "Apple MPS"
+    if device.type == "privateuseone":
+        import torch_directml  # noqa: PLC0415
+
+        index = device.index if device.index is not None else 0
+        return f"{torch_directml.device_name(index)}（{backend}）"
     return "CPU"
 
 
