@@ -202,10 +202,12 @@ def train(
         del state
 
     # 一致性约束需要调色板的 RGB，零号下标是透明，保持全零
-    if arch.colour_consistency > 0:
+    if model.cfg.colour_consistency > 0:
         palette = np.load(data_root / "palette.npy").astype(np.float32)
         model.colour_rgb[1 : len(palette) + 1].copy_(torch.from_numpy(palette))
-        print(f"均值色一致性约束权重 {arch.colour_consistency}，调色板 {len(palette):,} 色")
+        print(
+            f"均值色一致性约束权重 {model.cfg.colour_consistency}，调色板 {len(palette):,} 色"
+        )
 
     # torch.compile 只在 CUDA 上开：实测同一配置 16.3k → 52.3k tok/s。
     # ROCm 侧的 bf16 三角求解会退回通用求解器，编译直接失败，因此按后端判断。
