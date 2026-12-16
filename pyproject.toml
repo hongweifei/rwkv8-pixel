@@ -28,7 +28,7 @@ rocm = [
     "rocm-sdk-device-gfx1152==10.1.0",
 ]
 # Windows 上的 AMD 核显走 Direct3D 12 后端：ROCm 运行时在这类设备上可能无法分配显存
-directml = ["torch==2.4.1", "torchvision==0.19.1", "torch-directml>=0.2.5"]
+directml = ["torch==2.4.1", "torchvision==0.19.1", "torch-directml>=0.2.5.dev240914"]
 
 [project.scripts]
 pixel = "pixel.cli:app"

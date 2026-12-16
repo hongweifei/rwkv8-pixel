@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint as _checkpoint
 
 from ..tokens import TokenLayout
 from .block import RWKV8Block
@@ -91,7 +92,7 @@ class PixelLM(nn.Module):
         recompute = self.cfg.grad_checkpoint and self.training and torch.is_grad_enabled()
         for block in self.blocks:
             if recompute:
-                x = torch.utils.checkpoint.checkpoint(block, x, idx, use_reentrant=False)
+                x = _checkpoint(block, x, idx, use_reentrant=False)
             else:
                 x = block(x, idx)
         logits = self.out(torch.nn.functional.silu(self.head(self.ln_out(x))))
