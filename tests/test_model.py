@@ -13,7 +13,9 @@ def _layout() -> TokenLayout:
     return TokenLayout(n_color=32, n_tag=16, max_run=64)
 
 
-def _model(rosa: bool = False, grad_checkpoint: bool = False) -> PixelLM:
+def _model(
+    rosa: bool = False, grad_checkpoint: bool = False, colour_consistency: float = 0.0
+) -> PixelLM:
     cfg = ModelConfig(
         layout=_layout(),
         d_model=32,
@@ -25,6 +27,7 @@ def _model(rosa: bool = False, grad_checkpoint: bool = False) -> PixelLM:
         chunk=8,
         grad_checkpoint=grad_checkpoint,
         rosa=rosa,
+        colour_consistency=colour_consistency,
     )
     torch.manual_seed(0)
     return PixelLM(cfg)
@@ -349,3 +352,42 @@ def test_chunked_loss_matches_whole_batch() -> None:
 
     assert torch.isclose(chunked, reference, atol=1e-5)
     assert LOSS_CHUNK < index.numel()
+
+
+def test_colour_consistency_adds_loss() -> None:
+    """均值色一致性项会改变总损失，且随条件目标偏离而增大。"""
+    layout = _layout()
+    model = _model(colour_consistency=1.0)
+    torch.manual_seed(0)
+    index = torch.randint(0, layout.n_color, (2, 24))
+    targets = torch.randint(1, layout.n_color, (2, 24))
+    mask = torch.ones((2, 24))
+    area = torch.zeros((2, 24))
+    area[:, 2::2] = 4.0
+
+    model.colour_rgb[1] = torch.tensor([255.0, 0.0, 0.0])
+    model.colour_rgb[2] = torch.tensor([0.0, 0.0, 255.0])
+
+    near = torch.zeros((2, 3))
+    far = torch.full((2, 3), 255.0)
+    _, base = model(index, targets, mask)
+    _, close = model(index, targets, mask, None, area, near)
+    _, distant = model(index, targets, mask, None, area, far)
+
+    assert not torch.isclose(base, close, atol=1e-6)
+    # 条件目标偏离生成期望越多，这一项越大
+    assert float(distant) > float(close)
+
+
+def test_colour_consistency_disabled_by_default() -> None:
+    """权重为零时这一项完全不参与计算。"""
+    layout = _layout()
+    model = _model(layout)
+    torch.manual_seed(1)
+    index = torch.randint(0, layout.n_color, (2, 16))
+    targets = torch.randint(1, layout.n_color, (2, 16))
+    mask = torch.ones((2, 16))
+    area = torch.zeros((2, 16))
+    _, plain = model(index, targets, mask)
+    _, same = model(index, targets, mask, None, area, torch.zeros((2, 3)))
+    assert torch.isclose(plain, same)

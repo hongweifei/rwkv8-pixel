@@ -24,6 +24,7 @@ import io
 import json
 import os
 import re
+import zlib
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -81,6 +82,9 @@ class SourceSpec:
     # 阶段二的条件区域向四周各扩展几个粗格。相邻块因此共享粗格，
     # 接缝两侧拿到同一片信息；0 表示只取块自身对应的区域
     stage_two_margin: int = 0
+    # 切块起点的随机偏移开关。开启后每张图按内容散列取一个偏移，块的对齐方式
+    # 随之变化，模型因此见到任意偏移；推理时才能以半步长生成两次并取重叠平均
+    stage_two_jitter: int = 0
 
 
 def tokenize(text: str) -> list[str]:
@@ -254,6 +258,17 @@ class _Encoder:
         cls.layout = layout
         cls.word_index = {word: index for index, word in enumerate(vocab)}
 
+    @staticmethod
+    def _origin_jitter(block: int, seed: int) -> tuple[int, int]:
+        """按块长取一个随机起点偏移，让模型见到任意对齐方式的块。
+
+        种子由图像内容与档位散列得到，重建数据时结果可复现，与分片顺序无关。
+        """
+        if block <= 1:
+            return (0, 0)
+        generator = np.random.default_rng(seed)
+        return (int(generator.integers(0, block)), int(generator.integers(0, block)))
+
     @classmethod
     def encode_rows(
         cls, rows: list[dict], spec: SourceSpec
@@ -295,7 +310,14 @@ class _Encoder:
                         dtype=np.int32,
                     )
                 )
-                blocks = split_blocks(fine, coarse, tier.ratio, tier.block, spec.stage_two_margin)
+                origin = (
+                    cls._origin_jitter(tier.block, zlib.crc32(pixels.tobytes()) + tier.index)
+                    if spec.stage_two_jitter
+                    else (0, 0)
+                )
+                blocks = split_blocks(
+                    fine, coarse, tier.ratio, tier.block, spec.stage_two_margin, origin
+                )
                 for sample in _spread(blocks, spec.stage_two_blocks):
                     stage_two.append(
                         np.asarray(
@@ -486,6 +508,7 @@ def prepare(
             tier_levels=entry.get("tier_levels"),
             stage_two_blocks=entry.get("stage_two_blocks"),
             stage_two_margin=entry.get("stage_two_margin", 0),
+            stage_two_jitter=entry.get("stage_two_jitter", 0),
         )
         root = Path(entry["root"])
         paths = sorted(root.glob(spec.pattern))
@@ -574,6 +597,7 @@ def prepare(
         # 阶段二每个档位保留的细块数，None 表示全部。复核脚本据此还原取样
         "stage_two_blocks": resolved[0][1].stage_two_blocks,
         "stage_two_margin": resolved[0][1].stage_two_margin,
+        "stage_two_jitter": resolved[0][1].stage_two_jitter,
         "tiers": [
             {
                 "height": tier.height,

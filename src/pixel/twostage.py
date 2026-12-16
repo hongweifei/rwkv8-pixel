@@ -44,8 +44,28 @@ def coarse_region(
     return coarse[coarse_top : coarse_top + size, coarse_left : coarse_left + size]
 
 
+def block_origins(
+    height: int, width: int, block: int, origin: tuple[int, int] = (0, 0)
+) -> list[tuple[int, int]]:
+    """给定起点偏移时，覆盖整张网格的块起点列表。
+
+    起点为零时就是规则切分。起点带偏移时，先补一块贴住左上边的块，再按块长推进，
+    末尾不足一块的按边界裁短。相邻块因此在偏移处重叠一小条，训练时模型据此见到
+    任意偏移的对齐方式，推理时才能用重叠平均磨平接缝。
+    """
+    top_offset, left_offset = origin
+    tops = sorted({0, *range(top_offset, height, block)})
+    lefts = sorted({0, *range(left_offset, width, block)})
+    return [(top, left) for top in tops for left in lefts]
+
+
 def split_blocks(
-    fine: np.ndarray, coarse: np.ndarray, ratio: int, block: int, margin: int = 0
+    fine: np.ndarray,
+    coarse: np.ndarray,
+    ratio: int,
+    block: int,
+    margin: int = 0,
+    origin: tuple[int, int] = (0, 0),
 ) -> list[StageTwoSample]:
     """把一张细网格图切成若干块，每块配上它在粗图上的对应区域。
 
@@ -54,11 +74,10 @@ def split_blocks(
     """
     height, width = fine.shape
     out: list[StageTwoSample] = []
-    for top in range(0, height, block):
-        for left in range(0, width, block):
-            piece = fine[top : top + block, left : left + block]
-            region = coarse_region(coarse, top, left, block, ratio, margin)
-            out.append(StageTwoSample(coarse=region, fine=piece, origin=(top, left)))
+    for top, left in block_origins(height, width, block, origin):
+        piece = fine[top : top + block, left : left + block]
+        region = coarse_region(coarse, top, left, block, ratio, margin)
+        out.append(StageTwoSample(coarse=region, fine=piece, origin=(top, left)))
     return out
 
 

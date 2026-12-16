@@ -10,6 +10,7 @@ from pixel.tokens import TokenLayout
 from pixel.twostage import (
     StageTwoSample,
     assemble,
+    block_origins,
     coarse_region,
     encode_grid,
     image_span,
@@ -182,3 +183,27 @@ def test_split_blocks_with_margin_shares_context() -> None:
     assert len(plain) == len(wide) == 4
     assert plain[0].coarse.shape == (2, 2)
     assert wide[0].coarse.shape == (4, 4)
+
+
+def test_block_origins_cover_grid_with_jitter() -> None:
+    """带偏移的起点列表要覆盖整张网格，且相邻块在偏移处重叠。"""
+    origins = block_origins(20, 20, 8, (3, 3))
+    tops = sorted({top for top, _ in origins})
+    lefts = sorted({left for _, left in origins})
+    assert tops == [0, 3, 11, 19]
+    assert lefts == [0, 3, 11, 19]
+    # 整张网格都被覆盖
+    covered = np.zeros((20, 20), dtype=bool)
+    for top, left in origins:
+        covered[top : top + 8, left : left + 8] = True
+    assert covered.all()
+
+
+def test_split_blocks_with_jitter_keeps_targets_aligned() -> None:
+    """抖动起点之后，每块的目标片段仍然对应它自己的起点。"""
+    fine = np.arange(256, dtype=np.int64).reshape(16, 16)
+    coarse = np.zeros((4, 4), dtype=np.int64)
+    blocks = split_blocks(fine, coarse, 4, 8, margin=1, origin=(3, 5))
+    for sample in blocks:
+        top, left = sample.origin
+        np.testing.assert_array_equal(sample.fine, fine[top : top + 8, left : left + 8])

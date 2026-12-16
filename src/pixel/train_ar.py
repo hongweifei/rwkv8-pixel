@@ -41,6 +41,7 @@ def build_model(config: dict, dataset: TokenDataset) -> PixelLM:
         grad_checkpoint=config.get("grad_checkpoint", True),
         rosa=config.get("rosa", False),
         length_weight=config.get("length_weight", 0.3),
+        colour_consistency=float(config.get("colour_consistency", 0.0)),
     )
     return PixelLM(arch)
 
@@ -126,12 +127,14 @@ def train(
         train_indices = train_indices[: int(limit)]
     # 只有训练集混入模型自己的粗图预测，验证集始终用真值条件，指标才可比
     coarse_mix = float(config.get("coarse_mix", 0.0)) if stage == 2 else 0.0
+    consistency = float(config.get("colour_consistency", 0.0)) > 0
     train_set = TokenDataset(
         data_root,
         stage=stage,
         indices=train_indices,
         rosa=config.get("rosa", False),
         coarse_mix=coarse_mix,
+        consistency=consistency,
     )
     val_set = TokenDataset(data_root, stage=stage, indices=val_indices, rosa=config.get("rosa", False))
     lengths = train_set.lengths
@@ -198,6 +201,12 @@ def train(
             start_epoch = state["epoch"] + 1
         del state
 
+    # 一致性约束需要调色板的 RGB，零号下标是透明，保持全零
+    if arch.colour_consistency > 0:
+        palette = np.load(data_root / "palette.npy").astype(np.float32)
+        model.colour_rgb[1 : len(palette) + 1].copy_(torch.from_numpy(palette))
+        print(f"均值色一致性约束权重 {arch.colour_consistency}，调色板 {len(palette):,} 色")
+
     # torch.compile 只在 CUDA 上开：实测同一配置 16.3k → 52.3k tok/s。
     # ROCm 侧的 bf16 三角求解会退回通用求解器，编译直接失败，因此按后端判断。
     # 参数量要在包装前统计，OptimizedModule 走不通自定义方法
@@ -223,7 +232,14 @@ def train(
                 loss_mask = batch["loss_mask"].to(device, non_blocking=True)
                 predicted = batch["rosa"].to(device, non_blocking=True) if "rosa" in batch else None
                 with maybe_autocast(device, use_amp):
-                    _, loss = model(input_ids, targets, loss_mask, predicted)
+                    _, loss = model(
+                        input_ids,
+                        targets,
+                        loss_mask,
+                        predicted,
+                        batch.get("area"),
+                        batch.get("condition_mean"),
+                    )
                 total_loss += loss.item()
                 batches += 1
         return total_loss / max(batches, 1)
@@ -247,7 +263,14 @@ def train(
             predicted = batch["rosa"].to(device, non_blocking=True) if "rosa" in batch else None
 
             with maybe_autocast(device, use_amp):
-                _, loss = model(input_ids, targets, loss_mask, predicted)
+                _, loss = model(
+                    input_ids,
+                    targets,
+                    loss_mask,
+                    predicted,
+                    batch.get("area"),
+                    batch.get("condition_mean"),
+                )
 
             # 分块时间混合在极端序列上可能出现非有限值。跳过该步并计数，
             # 连续出现即停止。梯度累积中途遇到非有限值要整批作废：
@@ -311,6 +334,7 @@ def train(
                 "chunk": arch.chunk,
                 "rosa": arch.rosa,
                 "length_weight": arch.length_weight,
+                "colour_consistency": arch.colour_consistency,
             },
             "meta": full.meta,
             "stage": stage,

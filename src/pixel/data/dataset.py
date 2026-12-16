@@ -49,6 +49,7 @@ class TokenDataset(Dataset):
         indices: np.ndarray | None = None,
         rosa: bool = False,
         coarse_mix: float = 0.0,
+        consistency: bool = False,
     ) -> None:
         self.root = Path(root)
         self.stage = stage
@@ -69,6 +70,13 @@ class TokenDataset(Dataset):
             )
         if self._predicted is not None:
             self.lengths = self._spliced_lengths(self.lengths)
+        # 一致性约束需要条件区域的均值色，以及每个颜色 token 覆盖多少像素
+        self.consistency = consistency and stage == 2
+        if self.consistency:
+            palette = np.load(self.root / "palette.npy").astype(np.float32)
+            self.palette_rgb = np.concatenate(
+                [np.zeros((1, 3), dtype=np.float32), palette], axis=0
+            )
 
     def __len__(self) -> int:
         return len(self.indices)
@@ -138,7 +146,48 @@ class TokenDataset(Dataset):
         }
         if self.rosa:
             sample["rosa"] = self._rosa_hint(index, inputs)
+        if self.consistency:
+            sample["area"] = torch.from_numpy(self._areas(targets))
+            sample["condition_mean"] = torch.from_numpy(self._condition_mean(sequence))
         return sample
+
+    def _areas(self, targets: np.ndarray) -> np.ndarray:
+        """每个颜色 token 覆盖多少个像素，其余位置为零。
+
+        游程编码下颜色后面紧跟它的游程长度，因此直接从目标序列读出覆盖面积。
+        """
+        layout = self.layout
+        areas = np.zeros(targets.shape, dtype=np.float32)
+        values = np.flatnonzero((targets >= 1) & (targets < layout.n_color))
+        if values.size == 0:
+            return areas
+        shifted = np.minimum(values + 1, targets.shape[0] - 1)
+        follower = targets[shifted]
+        valid = (follower >= layout.n_color) & (follower < layout.n_color + layout.max_run)
+        areas[values[valid]] = (follower[valid] - layout.n_color + 1).astype(np.float32)
+        return areas
+
+    def _condition_mean(self, sequence: np.ndarray) -> np.ndarray:
+        """条件区域的平均颜色，作为一致性约束的目标。"""
+        from ..runs import decode_rows, parse_rows
+
+        layout = self.layout
+        begin = int(np.flatnonzero(sequence == layout.coarse_start)[0]) + 1
+        end = int(np.flatnonzero(sequence == layout.coarse_end)[0])
+        grid = decode_rows(
+            parse_rows(
+                sequence[begin:end].tolist(), layout.n_color, layout.max_run, layout.width_start
+            ),
+            0,
+        )
+        return self.mean_colour(grid)
+
+    def mean_colour(self, grid: np.ndarray) -> np.ndarray:
+        """网格中不透明像素的平均颜色，返回 (3,) 的 float32。"""
+        keep = grid > 0
+        if not keep.any():
+            return np.zeros(3, dtype=np.float32)
+        return self.palette_rgb[grid[keep].astype(np.int64)].mean(axis=0)
 
     def image_start(self, sequence: np.ndarray) -> int:
         """序列里最后一个 IMG_START 的下标。
@@ -315,4 +364,13 @@ def collate(
             length = len(item["rosa"])
             hints[row, :length] = item["rosa"]
         out["rosa"] = hints
+    if "area" in batch[0]:
+        # 覆盖像素数，补齐位置为零，一致性约束按权重自然忽略
+        areas = torch.zeros((len(batch), width), dtype=torch.float32)
+        for row, item in enumerate(batch):
+            length = len(item["area"])
+            areas[row, :length] = item["area"]
+        out["area"] = areas
+    if "condition_mean" in batch[0]:
+        out["condition_mean"] = torch.stack([item["condition_mean"] for item in batch])
     return out

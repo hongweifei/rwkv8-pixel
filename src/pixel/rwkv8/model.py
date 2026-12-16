@@ -34,6 +34,8 @@ class ModelConfig:
     # 长度码在损失里的权重。游程编码下长游程只需两个 token 就覆盖整行，
     # 不降权时模型会偏好大游程，输出退化为大块单色
     length_weight: float = 0.3
+    # 均值色一致性约束的权重。取零表示不加这一项
+    colour_consistency: float = 0.0
 
     @property
     def head_size(self) -> int:
@@ -51,6 +53,11 @@ class PixelLM(nn.Module):
         # 不增加主干深度的前提下提高这一段的判别力，代价只有 head_dim×d_model 的参数
         self.head = nn.Linear(cfg.d_model, cfg.head_dim, bias=False)
         self.out = nn.Linear(cfg.head_dim, cfg.layout.vocab_size, bias=False)
+        # 调色板各下标对应的 RGB，供一致性约束把颜色分布折算成平均色。
+        # 零号下标是透明，保持全零
+        self.register_buffer(
+            "colour_rgb", torch.zeros(cfg.layout.n_color, 3), persistent=False
+        )
         self.blocks = nn.ModuleList(
             RWKV8Block(
                 cfg.d_model,
@@ -74,6 +81,8 @@ class PixelLM(nn.Module):
         targets: torch.Tensor | None = None,
         loss_mask: torch.Tensor | None = None,
         predicted: torch.Tensor | None = None,
+        area: torch.Tensor | None = None,
+        condition_mean: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         x = self.emb(idx)
         if self.rosa_emb is not None:
@@ -112,7 +121,39 @@ class PixelLM(nn.Module):
                 reduction="none",
             )
             loss = loss + (piece * weights[start : start + LOSS_CHUNK]).sum()
-        return logits, loss / denom
+        loss = loss / denom
+
+        if area is not None and condition_mean is not None and self.cfg.colour_consistency > 0:
+            loss = loss + self.cfg.colour_consistency * self._colour_consistency(
+                rows, targets.shape, area, condition_mean
+            )
+        return logits, loss
+
+    def _colour_consistency(
+        self,
+        rows: torch.Tensor,
+        shape: torch.Size,
+        area: torch.Tensor,
+        condition_mean: torch.Tensor,
+    ) -> torch.Tensor:
+        """生成块的平均颜色应当等于条件区域的平均颜色。
+
+        逐样本取颜色位置的期望颜色（按模型分布加权），以该颜色覆盖的像素数为权重
+        求平均，再与条件区域的平均色求距离。这一步直接约束自由生成时的颜色漂移：
+        实测生成块的均值色离条件二十四个色距单位，真实块只离七个。
+        """
+        batch, length = shape
+        weights = area.reshape(-1)
+        if weights.sum() == 0:
+            return rows.new_zeros(())
+        colours = rows[: weights.shape[0], : self.colour_rgb.shape[0]]
+        probabilities = torch.softmax(colours.float(), dim=-1)
+        expected = probabilities @ self.colour_rgb
+        expected = expected * weights.unsqueeze(-1)
+        totals = expected.view(batch, length, 3).sum(dim=1)
+        counts = weights.view(batch, length).sum(dim=1, keepdim=True).clamp(min=1.0)
+        mean = totals / counts
+        return (mean - condition_mean.to(mean.dtype)).norm(dim=-1).mean()
 
     def _length_weight(self, targets: torch.Tensor) -> torch.Tensor:
         """长度码的损失权重，其余 token 为一。

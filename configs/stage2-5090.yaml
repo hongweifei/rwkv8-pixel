@@ -1,14 +1,15 @@
-data: data/two-stage-100k-m1
+data: data/two-stage-100k-mj
 output: out/stage2
 device: auto
 
 # 阶段二：以粗图为条件，把一个细块细化到细网格。
 # 每张图每个档位取六个细块，共一百八十万条样本，每轮约九亿 token。
-d_model: 512
+# 规模必须与阶段一一致：阶段二从阶段一的权重出发，层宽与输出头尺寸不符就载不进去
+d_model: 640
 n_layer: 12
 n_head: 8
 ffn_ratio: 4.0
-head_dim: 768
+head_dim: 1024
 
 # 与阶段一同值：实测块长 256 每步 1.05 秒、26.8k token 每秒，
 # 块长 128 为 1.44 秒、19.5k。分块只改变时间混合的切分方式，不影响结果。
@@ -47,3 +48,7 @@ split_seed: 0
 coarse_mix: 0.0
 
 length_weight: 1.0
+
+# 均值色一致性约束的权重。生成块按模型分布折算出的平均色应当接近条件区域的平均色；
+# 实测自由生成时两者相差二十四个色距单位，真实块只差七个。取零表示不加这一项。
+colour_consistency: 0.01

@@ -33,6 +33,9 @@ def prepare(
     stage_two_margin: Annotated[
         int, typer.Option(help="阶段二条件区域向四周扩展几个粗格，相邻块因此共享粗格")
     ] = 0,
+    stage_two_jitter: Annotated[
+        int, typer.Option(help="切块起点随机偏移的开关，开启后模型见到任意对齐方式")
+    ] = 0,
     workers: Annotated[int | None, typer.Option(help="编码进程数，缺省按 CPU 核数")] = None,
 ) -> None:
     """整理数据集：调色板、描述词表与两阶段的游程编码缓存。"""
@@ -44,6 +47,7 @@ def prepare(
         if stage_two_blocks is not None:
             entry["stage_two_blocks"] = stage_two_blocks
         entry["stage_two_margin"] = stage_two_margin
+        entry["stage_two_jitter"] = stage_two_jitter
     run(
         resolve_sources(entries),
         output,
