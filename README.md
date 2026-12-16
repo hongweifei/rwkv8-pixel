@@ -156,6 +156,14 @@ uv run pixel imagine \
 uv run pixel reconstruct --config configs/stage1-5090.yaml --count 8
 ```
 
+## 界面
+
+```bash
+uv run pixel gui --config configs/local-sample.yaml
+```
+
+图形界面里可以改权重路径、描述词与采样参数，生成在后台线程进行，结果直接显示并可以保存成图。找不到阶段二权重时会在状态栏说明并按阶段一粗网格输出。
+
 ## 测量
 
 `scripts/` 下是各项取值的实测依据，都在 5090 上跑过：
