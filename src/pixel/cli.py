@@ -36,6 +36,9 @@ def prepare(
     stage_two_jitter: Annotated[
         int, typer.Option(help="切块起点随机偏移的开关，开启后模型见到任意对齐方式")
     ] = 0,
+    stage_two_unit: Annotated[
+        str, typer.Option(help="阶段二目标单位：block 逐块，strip 整行条带")
+    ] = "block",
     workers: Annotated[int | None, typer.Option(help="编码进程数，缺省按 CPU 核数")] = None,
 ) -> None:
     """整理数据集：调色板、描述词表与两阶段的游程编码缓存。"""
@@ -48,6 +51,7 @@ def prepare(
             entry["stage_two_blocks"] = stage_two_blocks
         entry["stage_two_margin"] = stage_two_margin
         entry["stage_two_jitter"] = stage_two_jitter
+        entry["stage_two_unit"] = stage_two_unit
     run(
         resolve_sources(entries),
         output,

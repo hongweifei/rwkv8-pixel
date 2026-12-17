@@ -81,6 +81,41 @@ def split_blocks(
     return out
 
 
+def strip_origins(height: int, block: int) -> list[int]:
+    """行带起点：从第零行起每条带占 block 行，末条不足时裁短。"""
+    return list(range(0, height, block))
+
+
+def strip_region(
+    coarse: np.ndarray, top: int, block: int, ratio: int, margin: int = 0
+) -> np.ndarray:
+    """行带在粗图上对应的整行区域，上下各扩 margin 个粗行。
+
+    行带覆盖整幅图的宽度，因此条件区域横跨全部粗列；纵向对齐方式与逐块时一致，
+    把细像素坐标除以 ratio 得到粗行坐标。
+    """
+    base = max(1, block // ratio)
+    size = base + 2 * margin
+    coarse_top = max(0, top // ratio - margin)
+    return coarse[coarse_top : coarse_top + size, :]
+
+
+def split_strips(
+    fine: np.ndarray, coarse: np.ndarray, ratio: int, block: int, margin: int = 0
+) -> list[StageTwoSample]:
+    """把一张细网格图切成若干整行条带，每条配上它在粗图上对应的整行区域。
+
+    同一行内的相邻块落在同一条序列里，游程因此可以跨过原先的块边界。
+    """
+    height, width = fine.shape
+    out: list[StageTwoSample] = []
+    for top in strip_origins(height, block):
+        piece = fine[top : top + block, :]
+        region = strip_region(coarse, top, block, ratio, margin)
+        out.append(StageTwoSample(coarse=region, fine=piece, origin=(top, 0)))
+    return out
+
+
 def block_count(height: int, width: int, block: int) -> int:
     """给定网格尺寸与块边长时，切分得到的块数。"""
     return ((height + block - 1) // block) * ((width + block - 1) // block)

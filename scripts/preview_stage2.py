@@ -33,6 +33,8 @@ from pixel.twostage import (  # noqa: E402
     block_count,
     coarse_region,
     encode_grid,
+    strip_origins,
+    strip_region,
 )
 
 CELL = 192
@@ -76,8 +78,9 @@ def main() -> None:
 
     device = torch.device(args.device)
     coarse_model, layout, meta, val_indices = load_model(args.stage1, device)
-    margin = int(meta.get("stage_two_margin", 0))
-    fine_model, _, _, _ = load_model(args.stage2, device)
+    fine_model, _, fine_meta, _ = load_model(args.stage2, device)
+    margin = int(fine_meta.get("stage_two_margin", meta.get("stage_two_margin", 0)))
+    unit = str(fine_meta.get("stage_two_unit", "block"))
     palette = np.load(args.data / "palette.npy")
     dataset = TokenDataset(args.data, stage=1, indices=np.asarray(val_indices))
     picks = np.random.default_rng(args.seed).choice(len(dataset), size=args.count, replace=False)
@@ -123,18 +126,33 @@ def main() -> None:
         # 阶段二：每块配上它在粗图上的区域，成批细化
         block = min(tier.block, tier.height, tier.width)
         targets: list[StageTwoSample] = []
-        for top in range(0, tier.height, block):
-            for left in range(0, tier.width, block):
+        if unit == "strip":
+            for top in strip_origins(tier.height, block):
                 targets.append(
                     StageTwoSample(
-                        coarse=coarse_region(
-                            coarse, top, left, block, tier.ratio, margin
-                        ),
+                        coarse=strip_region(coarse, top, block, tier.ratio, margin),
                         fine=np.zeros((0, 0), dtype=np.int64),
-                        origin=(top, left),
+                        origin=(top, 0),
                     )
                 )
-        assert len(targets) == block_count(tier.height, tier.width, block)
+        else:
+            for top in range(0, tier.height, block):
+                for left in range(0, tier.width, block):
+                    targets.append(
+                        StageTwoSample(
+                            coarse=coarse_region(
+                                coarse, top, left, block, tier.ratio, margin
+                            ),
+                            fine=np.zeros((0, 0), dtype=np.int64),
+                            origin=(top, left),
+                        )
+                    )
+        expected = (
+            len(strip_origins(tier.height, block))
+            if unit == "strip"
+            else block_count(tier.height, tier.width, block)
+        )
+        assert len(targets) == expected
 
         refined: list[StageTwoSample] = []
         for start in range(0, len(targets), args.block_batch):
@@ -146,13 +164,16 @@ def main() -> None:
                         layout, condition, encode_grid(layout, item.coarse)
                     )
                 )
-                # 目标是一整块细图，尺寸取块边长而非粗图区域
-                sizes.append(
-                    (
-                        min(block, tier.height - item.origin[0]),
-                        min(block, tier.width - item.origin[1]),
+                # 目标是一整块或一整条细图，尺寸取块边长而非粗图区域
+                if unit == "strip":
+                    sizes.append((min(block, tier.height - item.origin[0]), tier.width))
+                else:
+                    sizes.append(
+                        (
+                            min(block, tier.height - item.origin[0]),
+                            min(block, tier.width - item.origin[1]),
+                        )
                     )
-                )
                 # 候选色限制在该块粗图的邻域内，消掉块间的颜色跳变
                 candidates.append(
                     colour_candidates(palette, item.coarse, args.colour_radius)
@@ -169,16 +190,14 @@ def main() -> None:
                 device,
                 temperature=0.9,
                 top_k=64,
-                max_tokens=6 * block * block,
+                max_tokens=6 * max(rows * cols for rows, cols in sizes),
                 use_amp=True,
                 generator=torch.Generator().manual_seed(args.seed),
                 colour_ids=None if any(item is None for item in candidates) else candidates,
                 height=[height for height, _ in sizes],
                 width=[columns for _, columns in sizes],
             )
-            for item, piece in zip(chunk, pieces, strict=True):
-                height = min(block, tier.height - item.origin[0])
-                columns = min(block, tier.width - item.origin[1])
+            for item, piece, (height, columns) in zip(chunk, pieces, sizes, strict=True):
                 refined.append(
                     StageTwoSample(
                         coarse=item.coarse,

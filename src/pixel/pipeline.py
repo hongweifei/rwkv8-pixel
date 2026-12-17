@@ -26,7 +26,15 @@ from .sample import (
 )
 from .sampling import encode_prompt, load_model, pick_tier
 from .tiers import TIERS
-from .twostage import StageTwoSample, assemble, block_origins, coarse_region, encode_grid
+from .twostage import (
+    StageTwoSample,
+    assemble,
+    block_origins,
+    coarse_region,
+    encode_grid,
+    strip_origins,
+    strip_region,
+)
 from .visual import grid_image
 
 
@@ -56,20 +64,34 @@ def refine(
     temperature: float = 0.9,
     top_k: int = 64,
     chunk: int = 64,
+    unit: str = "block",
 ) -> list[np.ndarray]:
-    """把一批图的全部块汇成一次生成，按起点各拼一张后取平均。"""
+    """把一批图的全部目标汇成一次生成，按起点各拼一张后取平均。
+
+    ``unit`` 为 ``"block"`` 时目标是逐块做重叠平均；为 ``"strip"`` 时目标是整行条带，
+    条带之间互相独立、不重叠加权。
+    """
     origins = [(0, 0)]
-    if overlap:
+    if overlap and unit == "block":
         origins.append((tiers[0].block // 2, tiers[0].block // 2))
 
     rendered: list[list[np.ndarray]] = []
     for origin in origins:
         blocks: list[tuple[int, StageTwoSample]] = []
         for position, tier in enumerate(tiers):
-            for top, left in block_origins(tier.height, tier.width, tier.block, origin):
-                region = coarse_region(
-                    coarses[position], top, left, tier.block, tier.ratio, margin
-                )
+            if unit == "strip":
+                slots = [(top, 0) for top in strip_origins(tier.height, tier.block)]
+            else:
+                slots = block_origins(tier.height, tier.width, tier.block, origin)
+            for top, left in slots:
+                if unit == "strip":
+                    region = strip_region(
+                        coarses[position], top, tier.block, tier.ratio, margin
+                    )
+                else:
+                    region = coarse_region(
+                        coarses[position], top, left, tier.block, tier.ratio, margin
+                    )
                 blocks.append(
                     (
                         position,
@@ -92,12 +114,17 @@ def refine(
                         layout, conditions[position], encode_grid(layout, item.coarse)
                     )
                 )
-                sizes.append(
-                    (
-                        min(tier.block, tier.height - item.origin[0]),
-                        min(tier.block, tier.width - item.origin[1]),
+                if unit == "strip":
+                    sizes.append(
+                        (min(tier.block, tier.height - item.origin[0]), tier.width)
                     )
-                )
+                else:
+                    sizes.append(
+                        (
+                            min(tier.block, tier.height - item.origin[0]),
+                            min(tier.block, tier.width - item.origin[1]),
+                        )
+                    )
             width = max(len(item) for item in prefixes)
             batch = torch.full((len(prefixes), width), layout.pad, dtype=torch.long)
             for row, item in enumerate(prefixes):
@@ -126,7 +153,10 @@ def refine(
         images = []
         cursor = 0
         for position, tier in enumerate(tiers):
-            count = len(block_origins(tier.height, tier.width, tier.block, origin))
+            if unit == "strip":
+                count = len(strip_origins(tier.height, tier.block))
+            else:
+                count = len(block_origins(tier.height, tier.width, tier.block, origin))
             images.append(assemble(tier.height, tier.width, finished[cursor : cursor + count]))
             cursor += count
         rendered.append(images)
@@ -159,6 +189,7 @@ def generate(
     temperature: float = 0.9,
     top_k: int = 64,
     overlap: bool = True,
+    unit: str = "block",
 ) -> list[np.ndarray]:
     """从条件生成细网格成图：先出粗图，再逐块细化并拼回整图。"""
     prefixes = [build_prefix(layout, condition) for condition in conditions]
@@ -196,6 +227,7 @@ def generate(
         seed=seed,
         temperature=temperature,
         top_k=top_k,
+        unit=unit,
     )
 
 
@@ -228,6 +260,7 @@ def run_imagine(
     stage1_model, layout, meta, _ = load_model(stage1_checkpoint, device)
     stage2_model, _, _, _ = load_model(stage2_checkpoint, device)
     vocab, palette, mapper, margin = load_bundle(data_root, meta)
+    unit = str(meta.get("stage_two_unit", "block"))
     tier = TIERS[pick_tier(length, aspect)]
     words = encode_prompt(prompt, vocab, meta["max_tags"])
     conditions = [Condition(words=words, tier=tier.index) for _ in range(num)]
@@ -251,6 +284,7 @@ def run_imagine(
         temperature=temperature,
         top_k=top_k,
         overlap=overlap,
+        unit=unit,
     )
     rendered = []
     for grid in images:

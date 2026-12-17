@@ -60,10 +60,11 @@ def main() -> None:
 
     device = torch.device(args.device)
     coarse_model, layout, meta, _ = load_model(args.stage1, device)
-    fine_model, _, _, _ = load_model(args.stage2, device)
+    fine_model, _, fine_meta, _ = load_model(args.stage2, device)
     palette = np.load(args.data / "palette.npy").astype(np.uint8)
     mapper = PaletteMapper(palette, meta["n_exact"], meta["uniform_bits"])
-    margin = int(meta.get("stage_two_margin", 0))
+    margin = int(fine_meta.get("stage_two_margin", meta.get("stage_two_margin", 0)))
+    unit = str(fine_meta.get("stage_two_unit", "block"))
     vocab = json.loads((args.data / "vocab.json").read_text(encoding="utf-8"))
     word_index = {word: index for index, word in enumerate(vocab)}
 
@@ -132,6 +133,7 @@ def main() -> None:
             margin,
             bool(args.overlap),
             args.seed,
+            unit=unit,
         )
 
         for position, image in enumerate(images):

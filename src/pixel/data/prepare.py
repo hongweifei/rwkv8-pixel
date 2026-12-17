@@ -39,7 +39,12 @@ from ..palette import UNIFORM_BITS, PaletteMapper, palette_from_counts, save_pal
 from ..runs import MAX_RUN
 from ..tiers import TIERS, tiers_for_size
 from ..tokens import TokenLayout
-from ..twostage import split_blocks, stage_one_sequence, stage_two_sequence
+from ..twostage import (
+    split_blocks,
+    split_strips,
+    stage_one_sequence,
+    stage_two_sequence,
+)
 
 # 词表规模。描述语料按词频截取，低频专名退化为忽略
 VOCAB_SIZE = 4000
@@ -75,10 +80,13 @@ class SourceSpec:
     convert_colors: int = 0
     # 每张图产出几个分辨率档。1 表示只取源尺寸对应的档，None 表示全部
     tier_levels: int | None = None
-    # 每个档位最多取几个细块进阶段二。None 表示全部。
+    # 每个档位最多取几个细块进阶段二。None 表示全部；按条带切分时这个数是条带的上限。
     # 一张图的全部分块在三个档位下约一百五十个，数据量上万后阶段二会膨胀到
     # 上千万条；按等距抽取可以保留跨图的多样性，同时把总量控制在可训练的规模
     stage_two_blocks: int | None = None
+    # 阶段二的目标单位：block 逐块，strip 整行条带。条带把同一行内的所有块放进一条
+    # 序列，游程可以跨过原先的块边界，横向的块缝因此消失
+    stage_two_unit: str = "block"
     # 阶段二的条件区域向四周各扩展几个粗格。相邻块因此共享粗格，
     # 接缝两侧拿到同一片信息；0 表示只取块自身对应的区域
     stage_two_margin: int = 0
@@ -310,14 +318,19 @@ class _Encoder:
                         dtype=np.int32,
                     )
                 )
-                origin = (
-                    cls._origin_jitter(tier.block, zlib.crc32(pixels.tobytes()) + tier.index)
-                    if spec.stage_two_jitter
-                    else (0, 0)
-                )
-                blocks = split_blocks(
-                    fine, coarse, tier.ratio, tier.block, spec.stage_two_margin, origin
-                )
+                if spec.stage_two_unit == "strip":
+                    blocks = split_strips(
+                        fine, coarse, tier.ratio, tier.block, spec.stage_two_margin
+                    )
+                else:
+                    origin = (
+                        cls._origin_jitter(tier.block, zlib.crc32(pixels.tobytes()) + tier.index)
+                        if spec.stage_two_jitter
+                        else (0, 0)
+                    )
+                    blocks = split_blocks(
+                        fine, coarse, tier.ratio, tier.block, spec.stage_two_margin, origin
+                    )
                 for sample in _spread(blocks, spec.stage_two_blocks):
                     stage_two.append(
                         np.asarray(
@@ -509,6 +522,7 @@ def prepare(
             stage_two_blocks=entry.get("stage_two_blocks"),
             stage_two_margin=entry.get("stage_two_margin", 0),
             stage_two_jitter=entry.get("stage_two_jitter", 0),
+            stage_two_unit=entry.get("stage_two_unit", "block"),
         )
         root = Path(entry["root"])
         paths = sorted(root.glob(spec.pattern))
@@ -598,6 +612,7 @@ def prepare(
         "stage_two_blocks": resolved[0][1].stage_two_blocks,
         "stage_two_margin": resolved[0][1].stage_two_margin,
         "stage_two_jitter": resolved[0][1].stage_two_jitter,
+        "stage_two_unit": resolved[0][1].stage_two_unit,
         "tiers": [
             {
                 "height": tier.height,

@@ -15,8 +15,11 @@ from pixel.twostage import (
     encode_grid,
     image_span,
     split_blocks,
+    split_strips,
     stage_one_sequence,
     stage_two_sequence,
+    strip_origins,
+    strip_region,
 )
 
 
@@ -207,3 +210,28 @@ def test_split_blocks_with_jitter_keeps_targets_aligned() -> None:
     for sample in blocks:
         top, left = sample.origin
         np.testing.assert_array_equal(sample.fine, fine[top : top + 8, left : left + 8])
+
+
+def test_strip_origins_cover_rows() -> None:
+    assert strip_origins(64, 16) == [0, 16, 32, 48]
+    assert strip_origins(50, 16) == [0, 16, 32, 48]
+
+
+def test_strip_region_spans_full_width_with_margin() -> None:
+    coarse = np.arange(64, dtype=np.int64).reshape(8, 8)
+    region = strip_region(coarse, 16, 8, 4, margin=1)
+    # 基础 2 行加边距各一行，横向覆盖全部 8 列
+    assert region.shape == (4, 8)
+    assert region[0, 0] == coarse[3, 0]
+
+
+def test_split_strips_targets_are_full_width() -> None:
+    fine = np.arange(16 * 24, dtype=np.int64).reshape(16, 24)
+    coarse = np.zeros((4, 6), dtype=np.int64)
+    strips = split_strips(fine, coarse, 4, 8, margin=1)
+    assert len(strips) == 2
+    for sample in strips:
+        assert sample.fine.shape[1] == 24
+        assert sample.origin[1] == 0
+        top = sample.origin[0]
+        np.testing.assert_array_equal(sample.fine, fine[top : top + 8])

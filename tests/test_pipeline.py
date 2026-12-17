@@ -107,3 +107,29 @@ def test_generate_overlap_average_shape_and_vocabulary() -> None:
     assert images[0].shape == (tier.height, tier.width)
     assert int(images[0].min()) >= 0
     assert int(images[0].max()) <= N_COLOR - 1
+
+
+def test_generate_strip_unit_returns_fine_grids() -> None:
+    """行带模式下整张细图仍由条带拼回同尺寸成图。"""
+    layout = _layout()
+    model = _model(layout)
+    palette = _palette()
+    mapper = PaletteMapper(palette, len(palette) - 1, 0)
+    tier = TIERS[0]
+    conditions = [Condition(words=[1], tier=tier.index)]
+    images = generate(
+        model,
+        model,
+        layout,
+        torch.device("cpu"),
+        mapper,
+        palette,
+        conditions,
+        [tier],
+        margin=1,
+        seed=0,
+        overlap=False,
+        unit="strip",
+    )
+    assert len(images) == 1
+    assert images[0].shape == (tier.height, tier.width)
