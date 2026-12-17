@@ -127,12 +127,12 @@ def main() -> None:
         block = min(tier.block, tier.height, tier.width)
         targets: list[StageTwoSample] = []
         if unit == "strip":
-            for top in strip_origins(tier.height, block):
+            for left in strip_origins(tier.width, block):
                 targets.append(
                     StageTwoSample(
-                        coarse=strip_region(coarse, top, block, tier.ratio, margin),
+                        coarse=strip_region(coarse, left, block, tier.ratio, margin),
                         fine=np.zeros((0, 0), dtype=np.int64),
-                        origin=(top, 0),
+                        origin=(0, left),
                     )
                 )
         else:
@@ -148,7 +148,7 @@ def main() -> None:
                         )
                     )
         expected = (
-            len(strip_origins(tier.height, block))
+            len(strip_origins(tier.width, block))
             if unit == "strip"
             else block_count(tier.height, tier.width, block)
         )
@@ -166,7 +166,7 @@ def main() -> None:
                 )
                 # 目标是一整块或一整条细图，尺寸取块边长而非粗图区域
                 if unit == "strip":
-                    sizes.append((min(block, tier.height - item.origin[0]), tier.width))
+                    sizes.append((tier.height, min(block, tier.width - item.origin[1])))
                 else:
                     sizes.append(
                         (

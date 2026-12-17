@@ -80,13 +80,13 @@ def refine(
         blocks: list[tuple[int, StageTwoSample]] = []
         for position, tier in enumerate(tiers):
             if unit == "strip":
-                slots = [(top, 0) for top in strip_origins(tier.height, tier.block)]
+                slots = [(0, left) for left in strip_origins(tier.width, tier.block)]
             else:
                 slots = block_origins(tier.height, tier.width, tier.block, origin)
             for top, left in slots:
                 if unit == "strip":
                     region = strip_region(
-                        coarses[position], top, tier.block, tier.ratio, margin
+                        coarses[position], left, tier.block, tier.ratio, margin
                     )
                 else:
                     region = coarse_region(
@@ -116,7 +116,7 @@ def refine(
                 )
                 if unit == "strip":
                     sizes.append(
-                        (min(tier.block, tier.height - item.origin[0]), tier.width)
+                        (tier.height, min(tier.block, tier.width - item.origin[1]))
                     )
                 else:
                     sizes.append(
@@ -154,7 +154,7 @@ def refine(
         cursor = 0
         for position, tier in enumerate(tiers):
             if unit == "strip":
-                count = len(strip_origins(tier.height, tier.block))
+                count = len(strip_origins(tier.width, tier.block))
             else:
                 count = len(block_origins(tier.height, tier.width, tier.block, origin))
             images.append(assemble(tier.height, tier.width, finished[cursor : cursor + count]))

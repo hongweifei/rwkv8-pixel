@@ -81,38 +81,40 @@ def split_blocks(
     return out
 
 
-def strip_origins(height: int, block: int) -> list[int]:
-    """行带起点：从第零行起每条带占 block 行，末条不足时裁短。"""
-    return list(range(0, height, block))
+def strip_origins(width: int, block: int) -> list[int]:
+    """条带起点：从第零列起每条带占 block 列，末条不足时裁短。"""
+    return list(range(0, width, block))
 
 
 def strip_region(
-    coarse: np.ndarray, top: int, block: int, ratio: int, margin: int = 0
+    coarse: np.ndarray, left: int, block: int, ratio: int, margin: int = 0
 ) -> np.ndarray:
-    """行带在粗图上对应的整行区域，上下各扩 margin 个粗行。
+    """条带在粗图上对应的整列区域，左右各扩 margin 个粗列。
 
-    行带覆盖整幅图的宽度，因此条件区域横跨全部粗列；纵向对齐方式与逐块时一致，
-    把细像素坐标除以 ratio 得到粗行坐标。
+    行宽 token 的可表示上限是 max_run，而细图宽可达 256，因此条带取纵向的整列
+    而不是横向的整行：列宽是块边长（至多 32），能装进行宽 token。条件区域沿纵向
+    覆盖整张粗图，横向把细像素坐标除以 ratio 得到粗列坐标。
     """
     base = max(1, block // ratio)
     size = base + 2 * margin
-    coarse_top = max(0, top // ratio - margin)
-    return coarse[coarse_top : coarse_top + size, :]
+    coarse_left = max(0, left // ratio - margin)
+    return coarse[:, coarse_left : coarse_left + size]
 
 
 def split_strips(
     fine: np.ndarray, coarse: np.ndarray, ratio: int, block: int, margin: int = 0
 ) -> list[StageTwoSample]:
-    """把一张细网格图切成若干整行条带，每条配上它在粗图上对应的整行区域。
+    """把一张细网格图切成若干整列条带，每条配上它在粗图上对应的整列区域。
 
-    同一行内的相邻块落在同一条序列里，游程因此可以跨过原先的块边界。
+    同一列内的全部块落在同一条序列里，逐行自回归时上下相邻的块共享前文，
+    纵向的块缝消失；条带之间互相独立。
     """
     height, width = fine.shape
     out: list[StageTwoSample] = []
-    for top in strip_origins(height, block):
-        piece = fine[top : top + block, :]
-        region = strip_region(coarse, top, block, ratio, margin)
-        out.append(StageTwoSample(coarse=region, fine=piece, origin=(top, 0)))
+    for left in strip_origins(width, block):
+        piece = fine[:, left : left + block]
+        region = strip_region(coarse, left, block, ratio, margin)
+        out.append(StageTwoSample(coarse=region, fine=piece, origin=(0, left)))
     return out
 
 

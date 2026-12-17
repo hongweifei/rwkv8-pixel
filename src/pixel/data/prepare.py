@@ -322,6 +322,18 @@ class _Encoder:
                     blocks = split_strips(
                         fine, coarse, tier.ratio, tier.block, spec.stage_two_margin
                     )
+                    if (
+                        spec.stage_two_blocks is not None
+                        and len(blocks) > spec.stage_two_blocks
+                    ):
+                        # 等距抽取会总是拿到最左一列；按图像内容散列取随机子集，各列覆盖均衡
+                        generator = np.random.default_rng(
+                            zlib.crc32(pixels.tobytes()) + tier.index
+                        )
+                        chosen = generator.choice(
+                            len(blocks), size=spec.stage_two_blocks, replace=False
+                        )
+                        blocks = [blocks[int(index)] for index in sorted(chosen)]
                 else:
                     origin = (
                         cls._origin_jitter(tier.block, zlib.crc32(pixels.tobytes()) + tier.index)

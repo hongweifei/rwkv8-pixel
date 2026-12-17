@@ -217,21 +217,21 @@ def test_strip_origins_cover_rows() -> None:
     assert strip_origins(50, 16) == [0, 16, 32, 48]
 
 
-def test_strip_region_spans_full_width_with_margin() -> None:
+def test_strip_region_spans_full_height_with_margin() -> None:
     coarse = np.arange(64, dtype=np.int64).reshape(8, 8)
     region = strip_region(coarse, 16, 8, 4, margin=1)
-    # 基础 2 行加边距各一行，横向覆盖全部 8 列
-    assert region.shape == (4, 8)
-    assert region[0, 0] == coarse[3, 0]
+    # 基础 2 列加边距各一列，纵向覆盖全部 8 行
+    assert region.shape == (8, 4)
+    assert region[0, 0] == coarse[0, 3]
 
 
-def test_split_strips_targets_are_full_width() -> None:
+def test_split_strips_targets_are_full_height() -> None:
     fine = np.arange(16 * 24, dtype=np.int64).reshape(16, 24)
     coarse = np.zeros((4, 6), dtype=np.int64)
     strips = split_strips(fine, coarse, 4, 8, margin=1)
-    assert len(strips) == 2
-    for sample in strips:
-        assert sample.fine.shape[1] == 24
-        assert sample.origin[1] == 0
-        top = sample.origin[0]
-        np.testing.assert_array_equal(sample.fine, fine[top : top + 8])
+    assert len(strips) == 3
+    for left, sample in enumerate(strips):
+        assert sample.fine.shape[0] == 16
+        assert sample.origin[0] == 0
+        assert sample.origin[1] == left * 8
+        np.testing.assert_array_equal(sample.fine, fine[:, left * 8 : left * 8 + 8])
