@@ -139,7 +139,7 @@ class App:
         self.var_temp = tk.DoubleVar(value=0.9)
         self.var_topk = tk.IntVar(value=64)
         self.var_seed = tk.IntVar(value=0)
-        self.var_overlap = tk.BooleanVar(value=True)
+        self.var_overlap = tk.BooleanVar(value=False)
         self.var_status = tk.StringVar(value="就绪")
 
         self._build()

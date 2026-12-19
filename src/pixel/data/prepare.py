@@ -90,8 +90,8 @@ class SourceSpec:
     # 阶段二的条件区域向四周各扩展几个粗格。相邻块因此共享粗格，
     # 接缝两侧拿到同一片信息；0 表示只取块自身对应的区域
     stage_two_margin: int = 0
-    # 切块起点的随机偏移开关。开启后每张图按内容散列取一个偏移，块的对齐方式
-    # 随之变化，模型因此见到任意偏移；推理时才能以半步长生成两次并取重叠平均
+    # 切块起点的随机偏移开关。开启后每张图按内容散列取一个粗格整数倍的偏移，
+    # 块的对齐方式随之错开但粗格对应保持整齐；关闭时全部从零开始对齐
     stage_two_jitter: int = 0
 
 
@@ -267,15 +267,21 @@ class _Encoder:
         cls.word_index = {word: index for index, word in enumerate(vocab)}
 
     @staticmethod
-    def _origin_jitter(block: int, seed: int) -> tuple[int, int]:
-        """按块长取一个随机起点偏移，让模型见到任意对齐方式的块。
+    def _origin_jitter(block: int, ratio: int, seed: int) -> tuple[int, int]:
+        """按粗格整数倍取一个随机起点偏移，让模型见到粗格对齐的各种偏移。
 
+        偏移必须是 ratio 的整数倍，块在粗图上的对应区域才与块内像素保持整齐的
+        逐格对应；任意像素偏移会让条件与目标错开半格，模型学到的对齐随之含糊。
         种子由图像内容与档位散列得到，重建数据时结果可复现，与分片顺序无关。
         """
-        if block <= 1:
+        steps = max(1, block // max(1, ratio))
+        if steps <= 1:
             return (0, 0)
         generator = np.random.default_rng(seed)
-        return (int(generator.integers(0, block)), int(generator.integers(0, block)))
+        return (
+            int(generator.integers(0, steps)) * ratio,
+            int(generator.integers(0, steps)) * ratio,
+        )
 
     @classmethod
     def encode_rows(
@@ -336,7 +342,9 @@ class _Encoder:
                         blocks = [blocks[int(index)] for index in sorted(chosen)]
                 else:
                     origin = (
-                        cls._origin_jitter(tier.block, zlib.crc32(pixels.tobytes()) + tier.index)
+                        cls._origin_jitter(
+                            tier.block, tier.ratio, zlib.crc32(pixels.tobytes()) + tier.index
+                        )
                         if spec.stage_two_jitter
                         else (0, 0)
                     )

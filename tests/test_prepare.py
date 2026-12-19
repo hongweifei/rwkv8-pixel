@@ -203,3 +203,15 @@ def test_prepare_chunks_and_merges(tmp_path, monkeypatch) -> None:
         if item.name not in ("tokens.npy", "offsets.npy")
     ]
     assert leftovers == []
+
+
+def test_origin_jitter_snaps_to_ratio_multiples() -> None:
+    """起点偏移取粗格的整数倍，块内像素与粗格保持整齐对应。"""
+    for seed in range(20):
+        top, left = _Encoder._origin_jitter(32, 4, seed)
+        assert top % 4 == 0 and left % 4 == 0
+        assert 0 <= top < 32 and 0 <= left < 32
+
+
+def test_origin_jitter_zero_when_no_room() -> None:
+    assert _Encoder._origin_jitter(4, 4, 1) == (0, 0)

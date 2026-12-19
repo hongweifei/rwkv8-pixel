@@ -34,7 +34,7 @@ def prepare(
         int, typer.Option(help="阶段二条件区域向四周扩展几个粗格，相邻块因此共享粗格")
     ] = 0,
     stage_two_jitter: Annotated[
-        int, typer.Option(help="切块起点随机偏移的开关，开启后模型见到任意对齐方式")
+        int, typer.Option(help="切块起点按粗格整数倍随机偏移的开关")
     ] = 0,
     stage_two_unit: Annotated[
         str, typer.Option(help="阶段二目标单位：block 逐块，strip 整行条带")
@@ -144,7 +144,7 @@ def imagine(
     temperature: Annotated[float, typer.Option(help="采样温度")] = 0.9,
     top_k: Annotated[int, typer.Option(help="截断到概率最高的前 k 个")] = 64,
     seed: Annotated[int, typer.Option(help="随机种子")] = 0,
-    overlap: Annotated[bool, typer.Option(help="两起点重叠平均，磨平块间接缝")] = True,
+    overlap: Annotated[bool, typer.Option(help="开启后按两个起点各生成一次并取平均，耗时翻倍")] = False,
     output: Annotated[Path, typer.Option(help="输出文件")] = Path("out/imagine.png"),
     length: Annotated[int, typer.Option(help="目标长边，取 64、128 或 256")] = 256,
     aspect: Annotated[str, typer.Option(help="宽高比，取 1:1、4:3、3:4、2:1 或 1:2")] = "3:4",

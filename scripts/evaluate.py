@@ -53,7 +53,7 @@ def main() -> None:
     parser.add_argument("--count", type=int, default=None, help="只评测前多少条")
     parser.add_argument("--batch", type=int, default=4, help="每批处理多少张图")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--overlap", type=int, default=1, help="是否做两起点重叠平均")
+    parser.add_argument("--overlap", type=int, default=0, help="是否做两起点重叠平均")
     parser.add_argument("--output", type=Path, default=None, help="把汇总写成 JSON")
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()

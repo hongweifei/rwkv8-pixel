@@ -188,7 +188,7 @@ def generate(
     seed: int = 0,
     temperature: float = 0.9,
     top_k: int = 64,
-    overlap: bool = True,
+    overlap: bool = False,
     unit: str = "block",
 ) -> list[np.ndarray]:
     """从条件生成细网格成图：先出粗图，再逐块细化并拼回整图。"""
@@ -251,7 +251,7 @@ def run_imagine(
     temperature: float = 0.9,
     top_k: int = 64,
     seed: int = 0,
-    overlap: bool = True,
+    overlap: bool = False,
     output: Path = Path("out/imagine.png"),
 ) -> None:
     """按描述跑完整的两阶段管线并写出拼图。"""

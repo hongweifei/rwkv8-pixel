@@ -1,9 +1,9 @@
-data: data/two-stage-100k-strip
+data: data/two-stage-100k-v2
 output: out/stage2
 device: auto
 
-# 阶段二：以粗图为条件，把一列纵向条带细化到细网格（宽度为块边长，高度为整图）。
-# 每张图每个档位随机取一条条带，共约三十万条样本，每轮约九亿 token。
+# 阶段二：以粗图为条件逐块细化细网格。每张图每个档位取六个细块进样本，条件区域
+# 在粗图上向四周各扩一格作边距，块起点按粗格整数倍散列错开以见到各种错位对齐。
 # 规模必须与阶段一一致：阶段二从阶段一的权重出发，层宽与输出头尺寸不符就载不进去
 d_model: 640
 n_layer: 12
@@ -21,9 +21,11 @@ deepembed: true
 rosa: true
 compile: false
 
-epochs: 1
+# 连续训练四轮，余弦退火到峰值的二十分之一
+epochs: 4
 token_budget: 32768
-# 阶段二的样本是一整条纵向条带，长度上千 token；按 token 预算出批，单批上限不卡条数
+# 阶段二的样本短，均值约五百 token。每批条数上限设为六十四，一批才刚好填满
+# token 预算；上限取三十二时算力利用率减半，实测吞吐从 26.8k 掉到 14.3k。
 max_batch: 64
 accumulate: 2
 

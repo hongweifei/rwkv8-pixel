@@ -147,7 +147,7 @@ uv run pixel imagine \
   --prompt "1girl long hair blue eyes smile" --length 256 --aspect 3:4 --num 4
 ```
 
-阶段二按两个起点各拼一张、在 RGB 空间取平均，`--overlap` 可关。设备按可用性自动选择：CUDA、ROCm、XPU、MPS、DirectML 与 CPU 走同一条路径，DirectML 用于 Windows 上的 AMD 核显。
+阶段二默认单起点一次拼成；`--overlap` 开启后按两个起点各拼一张、在 RGB 空间取平均，耗时翻倍。设备按可用性自动选择：CUDA、ROCm、XPU、MPS、DirectML 与 CPU 走同一条路径，DirectML 用于 Windows 上的 AMD 核显。
 
 训练检查点带优化器状态，体积是权重的三倍。导出推理包用 scripts/export_checkpoint.py。
 
